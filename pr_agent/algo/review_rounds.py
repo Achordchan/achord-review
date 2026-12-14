@@ -30,7 +30,6 @@ _HEADER_SHARE = 4
 # Room kept for the "(N older entries omitted for length.)" line and its newline.
 _NOTICE_RESERVE = 48
 
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usage guide.*?</details>",
                              re.DOTALL | re.IGNORECASE)
 _IMG_ALT_RE = re.compile(r"<img\b[^>]*\balt=\"([^\"]*)\"[^>]*>", re.IGNORECASE)
@@ -39,8 +38,14 @@ _BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|tr|li|h\d|details|summary|table)>", re
 # is content, not markup.
 _TAG_RE = re.compile(r"</?(?:a|b|strong|em|i|sub|sup|span|div|p|br|hr|img|details|summary|table|thead|tbody|"
                      r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)\b[^>]*>", re.IGNORECASE)
-# Code is shown as written: fenced blocks and inline code spans are not cleaned.
-_CODE_RE = re.compile(r"(^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\2[ \t]*$|`[^`\n]+`)", re.DOTALL | re.MULTILINE)
+# One left-to-right scan over the constructs that decide what a reader sees: whichever
+# starts first wins, as in Markdown. Code (fenced blocks, inline spans) is shown as written;
+# an HTML comment is hidden - including one that contains backticks.
+_SEGMENT_RE = re.compile(
+    r"(?P<fence>^[ \t]*(?P<mark>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=mark)[ \t]*$)"
+    r"|(?P<span>`[^`\n]+`)"
+    r"|(?P<comment><!--.*?-->)",
+    re.DOTALL | re.MULTILINE)
 # Lines every review summary carries; they say nothing about this PR.
 _SUMMARY_BOILERPLATE = ("PR Reviewer Guide", "Here are some key observations to aid the review process",
                         "PR contains tests", "No relevant tests", "No security concerns identified")
@@ -71,6 +76,13 @@ class PreviousRound:
     commit_sha: str = ""
     summary: str = ""
     findings: list = field(default_factory=list)
+    # When the round was first posted, if earlier than submitted_at: a summary edited in place
+    # sits in the timeline at its last edit, but the review it records began at its creation.
+    created_at: Optional[datetime.datetime] = None
+
+    @property
+    def started_at(self) -> datetime.datetime:
+        return min(as_utc(self.submitted_at), as_utc(self.created_at or self.submitted_at))
 
 
 @dataclass
@@ -131,7 +143,6 @@ def _short_sha(sha: str) -> str:
 
 
 def _clean_markup(text: str) -> str:
-    text = _HTML_COMMENT_RE.sub("", text)
     text = _IMG_ALT_RE.sub(lambda m: f"[{m.group(1)}]" if m.group(1) else "", text)
     text = _BREAK_RE.sub("\n", text)
     text = _TAG_RE.sub("", text)
@@ -141,14 +152,16 @@ def _clean_markup(text: str) -> str:
 def clean_comment_text(body: str) -> str:
     """Reduce a posted comment to the text a reader sees: no markers or layout tags.
 
-    Code is found first and left exactly as written, so an HTML comment, tag or entity the
-    author shows inside inline code or a fenced block keeps its meaning.
+    Code is left exactly as written, so an HTML comment, tag or entity the author shows inside
+    inline code or a fenced block keeps its meaning; a hidden HTML comment is dropped whole,
+    whatever it contains.
     """
     text = body or ""
     pieces, position = [], 0
-    for match in _CODE_RE.finditer(text):
+    for match in _SEGMENT_RE.finditer(text):
         pieces.append(_clean_markup(text[position:match.start()]))
-        pieces.append(match.group(0))
+        if match.group("comment") is None:
+            pieces.append(match.group(0))
         position = match.end()
     pieces.append(_clean_markup(text[position:]))
     text = "".join(pieces)
@@ -220,17 +233,31 @@ def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
     return _clip("\n".join(parts), entry_limit)
 
 
+def _entry(head: str, body: str, limit: int) -> str:
+    """One timeline entry of at most `limit` characters: a heading and its indented body.
+
+    The heading takes at most half, so the body always keeps room; the body is clipped after
+    indenting, so the indentation of a many-line body cannot push the entry past its limit.
+    Every body line is indented, so text quoted from the PR cannot pose as an entry heading
+    or as the block's ====== boundary.
+    """
+    head = _clip(head, max(1, limit // 2))
+    body = _indent(clean_comment_text(body))
+    room = limit - len(head) - 1
+    if not body or room < 4:
+        return head
+    return f"{head}\n{_clip(body, room)}"
+
+
 def _render_author_comment(comment: AuthorComment, entry_limit: int) -> str:
-    head = f"- [{_format_time(comment.created_at)}] PR author commented:"
-    return f"{head}\n{_indent(_clip(clean_comment_text(comment.body), entry_limit - len(head) - 3))}"
+    return _entry(f"- [{_format_time(comment.created_at)}] PR author commented:", comment.body, entry_limit)
 
 
 def _render_author_reply(reply: AuthorReply, entry_limit: int) -> str:
     head = f"- [{_format_time(reply.created_at)}] PR author replied to the finding"
     if reply.finding is not None:
         head += f" \"{_finding_title(reply.finding)}\" on {_location(reply.finding)}"
-    head += ":"
-    return f"{head}\n{_indent(_clip(clean_comment_text(reply.body), entry_limit - len(head) - 3))}"
+    return _entry(head + ":", reply.body, entry_limit)
 
 
 def _render_header(history: PreviousReviewRounds, limit: int) -> str:
@@ -282,7 +309,7 @@ def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: i
 
     header = _render_header(history, max_chars // _HEADER_SHARE)
 
-    first_review = min(as_utc(review_round.submitted_at) for review_round in history.rounds)
+    first_review = min(review_round.started_at for review_round in history.rounds)
     events = [(as_utc(review_round.submitted_at), 0, review_round) for review_round in history.rounds]
     events += [(as_utc(item.created_at), 1, item)
                for item in list(history.author_comments) + list(history.author_replies)

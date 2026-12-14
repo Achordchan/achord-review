@@ -61,6 +61,8 @@ def _parse_github_time(value) -> Optional[datetime]:
         return None
 
 
+# The compare endpoint lists at most this many changed files.
+_COMPARE_FILES_LIMIT = 300
 VERDICT_MARKER = "<!-- pr-agent-review-verdict"
 VERDICT_MARKER_RE = re.compile(r"<!-- pr-agent-review-verdict(?::\s*([0-9a-f]{7,40}))? -->")
 
@@ -1707,9 +1709,15 @@ class GithubProvider(GitProvider):
             match = VERDICT_MARKER_RE.search(body)
             if not match or not _is_own(review):
                 continue
+            marker_sha = match.group(1) or ""
+            commit_id = review.get("commit_id") or ""
+            # The marker may hold an abbreviated hash; prefer the full id of the same commit, so
+            # it compares equal to the head. A marker naming another commit is kept as is.
+            if not marker_sha or commit_id.startswith(marker_sha):
+                marker_sha = commit_id or marker_sha
             review_round = PreviousRound(
                 submitted_at=_parse_github_time(review.get("submitted_at")),
-                commit_sha=match.group(1) or review.get("commit_id") or "",
+                commit_sha=marker_sha,
                 summary=body,
             )
             rounds.append(review_round)
@@ -1720,16 +1728,19 @@ class GithubProvider(GitProvider):
         author_comments = []
         for comment in self._list_pr_json(f"{issue_api_url}/comments"):
             body = comment.get("body") or ""
-            if comment_matches_any_identity(body, identities):
-                if _is_own(comment):
-                    # The persistent comment is edited in place on every review. It is placed at
-                    # its creation, the first review: placing it at its last edit would date
-                    # the author's replies in between as earlier than any review, and drop them.
+            if _is_own(comment):
+                if comment_matches_any_identity(body, identities):
+                    # The persistent comment is edited in place on every review: its content is
+                    # the latest review's, so it sits in the timeline at its last edit, while
+                    # its creation still marks when reviewing began (see PreviousRound.started_at).
+                    created_at = _parse_github_time(comment.get("created_at"))
                     rounds.append(PreviousRound(
-                        submitted_at=_parse_github_time(comment.get("created_at") or comment.get("updated_at")),
+                        submitted_at=_parse_github_time(comment.get("updated_at")) or created_at,
+                        created_at=created_at,
                         summary=body,
                     ))
                 continue
+            # An author comment quoting an earlier review is still the author's own words.
             if _is_author(comment) and not is_bare_review_request(body):
                 author_comments.append(AuthorComment(
                     body=body, created_at=_parse_github_time(comment.get("created_at"))))
@@ -1782,9 +1793,12 @@ class GithubProvider(GitProvider):
                 # GitHub compares from the merge base. That is the change since the last review
                 # only when the reviewed commit is an ancestor of the head ("ahead"); after a
                 # rebase or a reset ("diverged", "behind") it would hide what was rewritten.
-                if getattr(compare, "status", None) == "ahead":
+                # GitHub returns at most 300 files per comparison; a list that long may be cut
+                # short, and a partial list would misstate what changed, so it stays unknown.
+                files = list(compare.files) if getattr(compare, "status", None) == "ahead" else None
+                if files is not None and len(files) < _COMPARE_FILES_LIMIT:
                     history.changed_files_since_last_review = [
-                        getattr(file, "filename", "") for file in compare.files if getattr(file, "filename", "")]
+                        getattr(file, "filename", "") for file in files if getattr(file, "filename", "")]
             except Exception as e:
                 # A force-push can leave the last reviewed commit unreachable from the head.
                 get_logger().info(f"Could not list files changed since the last review, error: {e}")
