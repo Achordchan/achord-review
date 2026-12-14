@@ -113,6 +113,9 @@ class PreviousReviewRounds:
     # None when unknown: no earlier commit, the provider could not compare, or history was
     # rewritten so the last reviewed commit is no longer an ancestor of the head.
     changed_files_since_last_review: Optional[list] = None
+    # True when this bot posts under the PR author's own account (a personal token on the
+    # author's PR): comments from that account without a bot marker may then be tool output.
+    author_is_bot: bool = False
 
     @property
     def last_reviewed_sha(self) -> str:
@@ -205,7 +208,7 @@ def _visible_pieces(text: str) -> list:
             if in_comment:
                 close = line.find("-->", position)
                 if close == -1:
-                    position = start = length
+                    start = length
                     break
                 in_comment = False
                 position = start = close + 3
@@ -294,6 +297,33 @@ def is_bare_review_request(body: str) -> bool:
     return words in _BARE_REQUEST_WORDS
 
 
+def looks_like_bot_output(body: str) -> bool:
+    """True for a comment that carries a PR-Agent marker or opens with a PR-Agent heading.
+
+    Used only when this bot posts under the PR author's own account, where the login cannot
+    tell the two apart. Short bot messages with neither (progress notes, errors, inline
+    /ask_line answers) still cannot be recognised; the rendered record says so.
+    """
+    if not isinstance(body, str):
+        return False
+    if "<!-- pr-agent" in body:
+        return True
+    from pr_agent.algo.utils import (
+        PRCodeSuggestionsHeader,
+        PRReviewHeader,
+        format_pr_code_suggestions_header,
+        format_pr_questions_header,
+        format_pr_review_header,
+    )
+    headings = (
+        format_pr_review_header(), format_pr_review_header(incremental=True),
+        PRReviewHeader.REGULAR.value, PRReviewHeader.INCREMENTAL.value,
+        format_pr_code_suggestions_header(), PRCodeSuggestionsHeader.SUMMARY.value,
+        format_pr_questions_header(escape_markdown=True), format_pr_questions_header(escape_markdown=False),
+    )
+    return body.lstrip().startswith(headings)
+
+
 def _clip(text: str, limit: int) -> str:
     if limit <= 0:
         return ""
@@ -371,38 +401,57 @@ def _render_author_reply(reply: AuthorReply, entry_limit: int) -> str:
 def _render_header(history: PreviousReviewRounds, limit: int) -> str:
     """Where the last review stood, in at most `limit` characters.
 
-    The changed-file list is cut to fit, so it can never crowd the history out.
+    It always says whether the code changed since the last review is known, so the model
+    never has to infer a baseline from silence. The changed-file list is cut to fit, so it
+    can never crowd the history out; a cut list says how many files it leaves out.
     """
+    lines = []
     last_sha = history.last_reviewed_sha
     if not last_sha:
-        return ""
-    line = f"Last reviewed commit: {_short_sha(last_sha)}"
-    if history.head_sha and history.head_sha == last_sha:
-        line += " (no new commits since that review)"
-    elif history.head_sha:
-        line += f"; the PR head is now {_short_sha(history.head_sha)}"
-    header = line + "."
-    changed = history.changed_files_since_last_review
-    if changed is not None and history.head_sha and history.head_sha != last_sha:
-        if not changed:
-            header += "\nNo files changed since that commit."
+        lines.append("The last reviewed commit is not known, so neither is the code changed since then.")
+    elif history.head_sha and history.head_sha == last_sha:
+        lines.append(f"Last reviewed commit: {_short_sha(last_sha)} (no new commits since that review).")
+    else:
+        line = f"Last reviewed commit: {_short_sha(last_sha)}"
+        if history.head_sha:
+            line += f"; the PR head is now {_short_sha(history.head_sha)}"
+        lines.append(line + ".")
+        changed = history.changed_files_since_last_review
+        if changed is None or not history.head_sha:
+            lines.append("The files changed since that commit are not known.")
+        elif not changed:
+            lines.append("No files changed since that commit.")
         else:
-            prefix, shown = "\nFiles changed since that commit: ", []
+            used = sum(len(line) + 1 for line in lines)
+            prefix, shown = "Files changed since that commit: ", []
             for index, path in enumerate(changed):
                 rest = len(changed) - index - 1
                 candidate = ", ".join(shown + [f"`{single_line(path)}`"])
-                tail = f" and {rest} more." if rest else "."
-                if len(header) + len(prefix) + len(candidate) + len(tail) > limit:
+                tail = f" and {rest} more (not named here)." if rest else "."
+                if used + len(prefix) + len(candidate) + len(tail) > limit:
                     break
                 shown.append(f"`{single_line(path)}`")
             rest = len(changed) - len(shown)
-            listed = ", ".join(shown)
             if not shown:
-                listed = f"{len(changed)} files"
+                listed = f"{len(changed)} files (not named here)"
             elif rest:
-                listed += f" and {rest} more"
-            header += f"{prefix}{listed}."
-    return _clip(header, limit)
+                listed = ", ".join(shown) + f" and {rest} more (not named here)"
+            else:
+                listed = ", ".join(shown)
+            lines.append(f"{prefix}{listed}.")
+    if history.author_is_bot:
+        lines.append("This bot posts under the PR author's account here, so an entry credited to the "
+                     "PR author may be output of this bot's other tools.")
+    if len("\n".join(lines)) > limit and len(lines) > 1 and lines[1].startswith("Files changed"):
+        # A cut-off list could read as complete: name no files rather than some.
+        lines[1] = "The files changed since that commit are not named here."
+    # Whole lines only: a line cut short could say less than it seems to. A dropped line
+    # leaves the baseline unstated, which the prompt treats as unknown.
+    header = _clip(lines[0], limit)
+    for line in lines[1:]:
+        if len(header) + 1 + len(line) <= limit:
+            header += "\n" + line
+    return header
 
 
 def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: int) -> str:
@@ -427,7 +476,7 @@ def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: i
     budget = max_chars - (len(header) + 2 if header else 0)
     if len(events) > 1:
         budget -= min(_NOTICE_RESERVE, budget // 2)
-    entry_limit = max(200, max_chars // _ENTRY_SHARE)
+    entry_limit = max(1, max_chars // _ENTRY_SHARE)
     kept = []
     for _, _, event in reversed(events):
         if isinstance(event, PreviousRound):

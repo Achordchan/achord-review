@@ -12,12 +12,18 @@ from pr_agent.algo.review_rounds import (
     PreviousFinding,
     PreviousReviewRounds,
     PreviousRound,
+    _render_author_comment,
     clean_comment_text,
     get_previous_rounds,
     is_bare_review_request,
     render_previous_rounds,
 )
-from pr_agent.algo.utils import PRReviewIdentity
+from pr_agent.algo.utils import (
+    PRCodeSuggestionsIdentity,
+    PRReviewIdentity,
+    format_pr_code_suggestions_header,
+    format_pr_questions_header,
+)
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import GitProvider
 from pr_agent.git_providers.github_provider import GithubProvider, _next_page_url
@@ -247,7 +253,9 @@ class TestGithubGathering:
         provider.repo_obj.compare.return_value.status = status
         history = provider.get_previous_review_rounds()
         assert history.changed_files_since_last_review is None
-        assert "No files changed" not in render_previous_rounds(history, 16000)
+        text = render_previous_rounds(history, 16000)
+        assert "No files changed" not in text
+        assert "The files changed since that commit are not known." in text
 
     def test_self_review_with_a_personal_token_keeps_author_replies(self):
         settings = get_settings()
@@ -267,6 +275,49 @@ class TestGithubGathering:
         assert len(history.rounds) == 1 and len(history.rounds[0].findings) == 1
         assert [r.body for r in history.author_replies] == ["Declined: closed by the caller."]
         assert [c.body for c in history.author_comments] == ["Kept the retry on purpose: the API is flaky."]
+
+    def test_self_review_leaves_recognisable_bot_output_out_of_the_author_record(self):
+        settings = get_settings()
+        original = settings.get("github_app.bot_user", "")
+        settings.set("github_app.bot_user", "")
+        try:
+            verdict = _review(7, "s\n<!-- pr-agent-review-verdict: 1111111 -->", "1111111", _t(9), login=AUTHOR)
+            suggestions = (f"{format_pr_code_suggestions_header()}\n"
+                           f"{PRCodeSuggestionsIdentity.SUMMARY.value}\n\nUse a context manager.")
+            ask_answer = f"{format_pr_questions_header()}\nwhy?\n\n### **Answer:**\nBecause."
+            pr = _PR(reviews=[verdict],
+                     issue_comments=[_issue_comment(suggestions, _t(10)),
+                                     _issue_comment(ask_answer, _t(11)),
+                                     _issue_comment("Kept the retry on purpose: the API is flaky.", _t(12))])
+            provider = _provider(pr)
+            provider.github_user_id = AUTHOR
+            history = provider.get_previous_review_rounds()
+        finally:
+            settings.set("github_app.bot_user", original)
+        assert [c.body for c in history.author_comments] == ["Kept the retry on purpose: the API is flaky."]
+        assert history.author_is_bot
+        assert "may be output of this bot's other tools" in render_previous_rounds(history, 16000)
+
+    def test_bot_output_from_another_account_stays_out_only_by_login(self, bot_user):
+        # Without a shared account, a comment by the author that quotes bot output is theirs.
+        quoted = f"{format_pr_code_suggestions_header()}\nI disagree with all of these."
+        pr = _PR(reviews=[_review(1, "s\n<!-- pr-agent-review-verdict: 1111111 -->", "1111111", _t(9))],
+                 issue_comments=[_issue_comment(quoted, _t(10))])
+        history = _provider(pr).get_previous_review_rounds()
+        assert [c.body for c in history.author_comments] == [quoted]
+        assert not history.author_is_bot
+        assert "other tools" not in render_previous_rounds(history, 16000)
+
+    def test_draft_reply_in_a_pending_review_is_not_published_history(self, bot_user):
+        marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
+        pending = {"id": 5, "body": "", "commit_id": "1111111", "state": "PENDING", "user": _user(AUTHOR)}
+        pr = _PR(reviews=[_review(6, marker, "1111111", _t(9)), pending],
+                 comments=[_inline(1, _finding_body("Leak"), _t(9), review_id=6),
+                           _inline(2, "Draft: maybe it is fine?", _t(10), login=AUTHOR, review_id=5, reply_to=1),
+                           _inline(3, "Declined: closed by the caller.", _t(11), login=AUTHOR, review_id=8,
+                                   reply_to=1)])
+        history = _provider(pr).get_previous_review_rounds()
+        assert [r.body for r in history.author_replies] == ["Declined: closed by the caller."]
 
     def test_logins_compare_case_insensitively(self):
         settings = get_settings()
@@ -303,7 +354,9 @@ class TestGithubGathering:
         history = provider.get_previous_review_rounds()
         assert history.last_reviewed_sha == ""
         provider.repo_obj.compare.assert_not_called()
-        assert "Last reviewed commit" not in render_previous_rounds(history, 16000)
+        text = render_previous_rounds(history, 16000)
+        assert "Last reviewed commit:" not in text
+        assert "The last reviewed commit is not known" in text
 
     @pytest.mark.parametrize("name", ["link", "Link", "LINK"])
     def test_next_page_header_is_found_in_any_case(self, name):
@@ -400,19 +453,42 @@ class TestRendering:
     def test_long_changed_file_list_cannot_crowd_out_history(self):
         history = _history(1)
         history.changed_files_since_last_review = [f"src/very/long/package/path/module_{i}.py" for i in range(30)]
-        text = render_previous_rounds(history, 600)
+        text = render_previous_rounds(history, 1200)
         assert "finding 0" in text
-        assert "more." in text
-        assert len(text) <= 600
+        assert "module_0.py" in text and "more (not named here)." in text
+        assert len(text) <= 1200
+        # Smaller: no names at all, never a cut-off list that could read as complete.
+        assert "30 files (not named here)" in render_previous_rounds(history, 600)
+        text = render_previous_rounds(history, 300)
+        assert "module_" not in text and "Files changed" not in text and "\u2026\n\n" not in text
 
     def test_omission_notice_never_cuts_the_newest_entry(self):
         history = _history(3, body_len=150)
         history.author_comments = [AuthorComment("Newest explanation " + "y" * 80 + " END", _t(20))]
-        for cap in range(300, 1200, 7):
+        newest = _render_author_comment(history.author_comments[0], 10_000)
+        for cap in range(3 * len(newest) + 3, 1200, 7):
             text = render_previous_rounds(history, cap)
             assert len(text) <= cap
             if text:
                 assert text.endswith(" END"), cap
+
+    def test_each_entry_respects_its_share_of_a_small_cap(self):
+        history = _history(1, body_len=50)
+        history.head_sha = "0" * 8  # a short header
+        history.author_comments = [AuthorComment("first " + "a" * 400, _t(10)),
+                                   AuthorComment("second " + "b" * 400, _t(11))]
+        text = render_previous_rounds(history, 450)
+        assert len(text) <= 450
+        entries = text.split("\n- [")[1:]
+        assert entries and all(len(entry) + 3 <= 450 // 3 for entry in entries)
+        # Neither long comment may take more than a third, so the newest two both fit.
+        assert "second" in text and "first" in text
+
+    def test_tiny_caps_never_overflow(self):
+        history = _history(2, body_len=200)
+        history.author_comments = [AuthorComment("x" * 300, _t(10))]
+        for cap in range(1, 301):
+            assert len(render_previous_rounds(history, cap)) <= cap
 
     def test_single_huge_entry_is_clipped(self):
         text = render_previous_rounds(_history(1, body_len=50_000), 2000)
@@ -614,7 +690,9 @@ class TestPromptGating:
         # An unaddressed finding must not vanish just because it is in the record.
         assert "still present in the code and that the author has neither fixed nor declined" in system
         assert "Do not ask to undo a change that an earlier round requested" in system
-        assert "changed since the last reviewed commit" in system
+        assert "shows unchanged since the last reviewed commit" in system
+        # An unknown or partial baseline falls back to a full review of the diff.
+        assert "review the code in the diff in full" in system
         assert "Do not ask to undo" not in user
 
 

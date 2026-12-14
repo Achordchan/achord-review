@@ -100,7 +100,7 @@ This PR was reviewed before. The user message carries an "Earlier review rounds"
 - An earlier finding that is still present in the code and that the author has neither fixed nor declined still stands: report it again, at its severity. Being in the record does not make it resolved.
 - Do not raise again a finding the author has resolved, or explicitly declined with a reason that holds against the code, unless code changed since then reopens it.
 - Do not ask to undo a change that an earlier round requested. If that change introduced a problem, report the problem and say which earlier finding it came from, so the trade-off is visible.
-- Judge new findings on the code changed since the last reviewed commit. Code that an earlier round already reviewed without objection gets a new finding only for a definite, serious defect.
+- Code that the record shows unchanged since the last reviewed commit, and that an earlier round reviewed without objection, gets a new finding only for a definite, serious defect. The record shows code unchanged only when it names that commit and either says there are no new commits or names every file changed since then, and the code's file is not among them. Where it does not (the commit or the changed files are unknown, or some changed files are not named), review the code in the diff in full; the rules above still apply.
 {% endif %}
 
 

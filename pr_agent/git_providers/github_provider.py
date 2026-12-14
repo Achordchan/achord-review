@@ -26,7 +26,7 @@ from ..algo.inline_comment_dedup import (KEY_ISSUE_LOCATION_MARKER_RE,
 from ..algo.language_handler import is_valid_file
 from ..algo.review_rounds import (AuthorComment, AuthorReply, PreviousFinding,
                                   PreviousReviewRounds, PreviousRound, as_utc,
-                                  is_bare_review_request)
+                                  is_bare_review_request, looks_like_bot_output)
 from ..algo.types import EDIT_TYPE
 from ..algo.utils import (Range, clip_tokens, comment_matches_any_identity,
                           find_line_number_of_relevant_line_in_file,
@@ -1697,10 +1697,15 @@ class GithubProvider(GitProvider):
         def _is_own(item: dict) -> bool:
             return _login(item) == own_login
 
+        # With a personal token on the author's own PR the two logins coincide: the bot's
+        # reviews are then told apart by their markers, and its other recognisable output is
+        # left out of the author's words (see looks_like_bot_output for what is not caught).
+        author_is_bot = bool(author) and author == own_login
+
         def _is_author(item: dict) -> bool:
-            # With a personal token on the author's own PR the two logins coincide: the bot's
-            # reviews are then told apart by their markers, and everything else is the author's.
-            return bool(author) and _login(item) == author
+            if not author or _login(item) != author:
+                return False
+            return not (author_is_bot and looks_like_bot_output(item.get("body") or ""))
 
         pr_api_url = f"{self.base_url}/repos/{self.repo}/pulls/{self.pr_num}"
         issue_api_url = f"{self.base_url}/repos/{self.repo}/issues/{self.pr_num}"
@@ -1757,14 +1762,15 @@ class GithubProvider(GitProvider):
         replies = []
         for comment in self._list_pr_json(f"{pr_api_url}/comments"):
             body = comment.get("body") or ""
+            # A pending review's comments, findings and replies alike, are unpublished drafts.
+            if comment.get("pull_request_review_id") in pending_review_ids:
+                continue
             if comment.get("in_reply_to_id"):
                 if _is_author(comment):
                     replies.append((comment["in_reply_to_id"], body,
                                     _parse_github_time(comment.get("created_at"))))
                 continue
             if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
-                continue
-            if comment.get("pull_request_review_id") in pending_review_ids:
                 continue
             line_end = comment.get("original_line") or comment.get("line")
             line_start = comment.get("original_start_line") or comment.get("start_line") or line_end
@@ -1795,7 +1801,8 @@ class GithubProvider(GitProvider):
         rounds.sort(key=lambda review_round: as_utc(review_round.submitted_at))
         history = PreviousReviewRounds(rounds=rounds, author_comments=author_comments,
                                        author_replies=author_replies,
-                                       head_sha=self.get_head_commit_sha() or "")
+                                       head_sha=self.get_head_commit_sha() or "",
+                                       author_is_bot=author_is_bot)
         last_sha = history.last_reviewed_sha
         if rounds and last_sha and history.head_sha and last_sha != history.head_sha:
             try:
