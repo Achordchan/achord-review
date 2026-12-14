@@ -3,11 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from jinja2 import Environment, StrictUndefined
+from jinja2 import Environment, StrictUndefined, select_autoescape
 
 from pr_agent.algo.inline_comment_dedup import key_issue_body_with_markers
 from pr_agent.algo.review_rounds import (
     AuthorComment,
+    AuthorReply,
     PreviousFinding,
     PreviousReviewRounds,
     PreviousRound,
@@ -19,7 +20,7 @@ from pr_agent.algo.review_rounds import (
 from pr_agent.algo.utils import PRReviewIdentity
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.git_provider import GitProvider
-from pr_agent.git_providers.github_provider import GithubProvider
+from pr_agent.git_providers.github_provider import GithubProvider, _next_page_url
 
 BOT = "achord-review[bot]"
 AUTHOR = "alice"
@@ -62,7 +63,7 @@ def _issue_comment(body, at, login=AUTHOR):
 
 
 class _Requester:
-    """Serves the three list endpoints as GitHub does: raw JSON pages linked by a Link header."""
+    """Serves the three list endpoints as PyGithub's requester does: JSON pages, lower-cased headers."""
 
     def __init__(self, pages):
         self.pages = pages
@@ -77,7 +78,7 @@ class _Requester:
         chunks = [items[i:i + 2] for i in range(0, len(items), 2)] or [[]]
         headers = {}
         if page < len(chunks):
-            headers["Link"] = f'<{base}?per_page=100&page={page + 1}>; rel="next"'
+            headers["link"] = f'<{base}?per_page=100&page={page + 1}>; rel="next"'
         return headers, chunks[page - 1]
 
 
@@ -98,7 +99,7 @@ def _provider(pr, head_sha="2222222222", changed=("src/app.py",)):
     provider.last_commit_id = SimpleNamespace(sha=head_sha)
     provider.repo_obj = MagicMock()
     provider.repo_obj.compare.return_value = SimpleNamespace(
-        files=[SimpleNamespace(filename=name) for name in changed])
+        status="ahead", files=[SimpleNamespace(filename=name) for name in changed])
     return provider
 
 
@@ -151,7 +152,9 @@ class TestGithubGathering:
         assert [f.path for f in review_round.findings] == ["src/app.py"]
         finding = review_round.findings[0]
         assert (finding.line_start, finding.line_end) == (10, 12)
-        assert finding.author_replies == ["Intentional: empty input is rejected upstream."]
+        # The author's reply is its own timeline entry, tied to the finding it answers.
+        assert [(r.body, r.finding) for r in history.author_replies] == [
+            ("Intentional: empty input is rejected upstream.", finding)]
         # A bare review request carries no reasoning; other people's comments are not the author's.
         assert [c.body for c in history.author_comments] == [
             "@achord-review I kept `~~~suggestion` literal on purpose: Azure renders it as text anyway."]
@@ -176,6 +179,43 @@ class TestGithubGathering:
         history = _provider(pr).get_previous_review_rounds()
         assert [r.summary for r in history.rounds] == [body]
         assert history.author_comments == []
+
+    def test_unknown_bot_login_gives_no_history(self):
+        settings = get_settings()
+        original = settings.get("github_app.bot_user", "")
+        settings.set("github_app.bot_user", "")
+        try:
+            verdict = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
+            provider = _provider(_PR(reviews=[_review(1, verdict, "1111111", _t(9), login="mallory")]))
+            provider.github_client = MagicMock()
+            provider.github_client.get_user.side_effect = RuntimeError("no user for an App token")
+            history = provider.get_previous_review_rounds()
+        finally:
+            settings.set("github_app.bot_user", original)
+        assert history.rounds == []
+        assert provider.pr._requester.urls == []
+
+    def test_author_comment_between_persistent_review_and_its_edit_is_kept(self, bot_user):
+        body = f"## PR Reviewer Guide 🔍\n\n{PRReviewIdentity.REGULAR.value}\n\nlatest summary"
+        persistent = _issue_comment(body, _t(8), login=BOT)
+        persistent["updated_at"] = _iso(_t(12))
+        pr = _PR(issue_comments=[persistent, _issue_comment("Declined: the cache is per request.", _t(10))])
+        history = _provider(pr).get_previous_review_rounds()
+        assert "Declined: the cache is per request." in render_previous_rounds(history, 16000)
+
+    @pytest.mark.parametrize("status", ["diverged", "behind"])
+    def test_rewritten_history_leaves_changed_files_unknown(self, bot_user, status):
+        verdict = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
+        provider = _provider(_PR(reviews=[_review(1, verdict, "1111111", _t(9))]), changed=())
+        provider.repo_obj.compare.return_value.status = status
+        history = provider.get_previous_review_rounds()
+        assert history.changed_files_since_last_review is None
+        assert "No files changed" not in render_previous_rounds(history, 16000)
+
+    @pytest.mark.parametrize("name", ["link", "Link", "LINK"])
+    def test_next_page_header_is_found_in_any_case(self, name):
+        headers = {name: '<https://api.github.com/x?page=2>; rel="next"'}
+        assert _next_page_url(headers) == "https://api.github.com/x?page=2"
 
     def test_compare_failure_leaves_changed_files_unknown(self, bot_user):
         verdict = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
@@ -225,6 +265,32 @@ class TestRendering:
         assert "finding 0" not in text
         assert "older entries omitted for length" in text
 
+    def test_newest_reply_to_an_old_finding_survives_the_cap(self):
+        history = _history(6, body_len=400)
+        old_finding = history.rounds[0].findings[0]
+        history.author_replies = [AuthorReply("Declined: callers never pass None.", _t(20), old_finding)]
+        text = render_previous_rounds(history, 1500)
+        assert "Review round on commit 00000000" not in text  # the old round itself is dropped
+        assert 'replied to the finding "finding 0' in text and "`f0.py` lines 1-3" in text
+        assert text.rstrip().endswith("Declined: callers never pass None.")
+
+    def test_long_changed_file_list_cannot_crowd_out_history(self):
+        history = _history(1)
+        history.changed_files_since_last_review = [f"src/very/long/package/path/module_{i}.py" for i in range(30)]
+        text = render_previous_rounds(history, 600)
+        assert "finding 0" in text
+        assert "more." in text
+        assert len(text) <= 600
+
+    def test_omission_notice_never_cuts_the_newest_entry(self):
+        history = _history(3, body_len=150)
+        history.author_comments = [AuthorComment("Newest explanation " + "y" * 80 + " END", _t(20))]
+        for cap in range(300, 1200, 7):
+            text = render_previous_rounds(history, cap)
+            assert len(text) <= cap
+            if text:
+                assert text.endswith(" END"), cap
+
     def test_single_huge_entry_is_clipped(self):
         text = render_previous_rounds(_history(1, body_len=50_000), 2000)
         assert 0 < len(text) <= 2000
@@ -250,6 +316,14 @@ class TestRendering:
         assert "List<String>" in cleaned
         assert "<b>kept</b>" in cleaned
         assert "<summary>" not in cleaned
+
+    def test_html_comments_inside_code_are_kept(self):
+        body = ("Keep `<!-- pr-agent-dedup: abc -->` as is.<!-- pr-agent-dedup: 0123456789ab -->\n\n"
+                "```html\n<!-- literal -->\n```")
+        cleaned = clean_comment_text(body)
+        assert "`<!-- pr-agent-dedup: abc -->`" in cleaned
+        assert "<!-- literal -->" in cleaned
+        assert "0123456789ab" not in cleaned
 
     def test_summary_boilerplate_is_dropped(self):
         history = _history(1)
@@ -324,7 +398,9 @@ class TestPromptGating:
             "require_severity": False, "require_suggested_fix": False,
         }
         template = get_settings().pr_review_prompt.system
-        return Environment(undefined=StrictUndefined).from_string(template).render(variables)
+        # select_autoescape() leaves string templates unescaped, as production rendering does.
+        environment = Environment(autoescape=select_autoescape(default_for_string=False), undefined=StrictUndefined)
+        return environment.from_string(template).render(variables)
 
     def test_block_absent_on_first_review(self):
         rendered = self._render("")

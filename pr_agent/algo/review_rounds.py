@@ -25,7 +25,10 @@ DEFAULT_MAX_CHARS = 16000
 # One entry may take at most this share of the budget, so a single long summary cannot
 # push every other round out.
 _ENTRY_SHARE = 3
-_MAX_CHANGED_FILES = 30
+# The "where the last review stood" header may take at most this share of the budget.
+_HEADER_SHARE = 4
+# Room kept for the "(N older entries omitted for length.)" line and its newline.
+_NOTICE_RESERVE = 48
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usage guide.*?</details>",
@@ -41,6 +44,7 @@ _CODE_RE = re.compile(r"(^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\2[ \t]*$|`[^`\n]
 # Lines every review summary carries; they say nothing about this PR.
 _SUMMARY_BOILERPLATE = ("PR Reviewer Guide", "Here are some key observations to aid the review process",
                         "PR contains tests", "No relevant tests", "No security concerns identified")
+_TITLE_RE = re.compile(r"\*\*(.+?)\*\*")
 _BLANK_LINES_RE = re.compile(r"\n\s*\n(?:\s*\n)+")
 _MENTION_OR_COMMAND_RE = re.compile(r"(?:^|(?<=\s))(?:@[\w.\-\[\]]+|/\w[\w\-]*)")
 # What remains of a comment that only asked for a review, once mentions and slash commands
@@ -58,7 +62,6 @@ class PreviousFinding:
     line_end: Optional[int] = None
     # The code under the comment has changed since it was posted.
     outdated: bool = False
-    author_replies: list = field(default_factory=list)
 
 
 @dataclass
@@ -78,11 +81,26 @@ class AuthorComment:
 
 
 @dataclass
+class AuthorReply:
+    """The PR author's reply in the thread of an earlier inline finding.
+
+    A reply is its own entry in the timeline, not part of its finding's round: the newest
+    answer to an old finding must survive when the budget drops that old round. It names
+    its finding so it still reads on its own.
+    """
+    body: str
+    created_at: Optional[datetime.datetime] = None
+    finding: Optional[PreviousFinding] = None
+
+
+@dataclass
 class PreviousReviewRounds:
     rounds: list = field(default_factory=list)
     author_comments: list = field(default_factory=list)
+    author_replies: list = field(default_factory=list)
     head_sha: str = ""
-    # None when unknown (no earlier commit, or the provider could not compare).
+    # None when unknown: no earlier commit, the provider could not compare, or history was
+    # rewritten so the last reviewed commit is no longer an ancestor of the head.
     changed_files_since_last_review: Optional[list] = None
 
     @property
@@ -113,6 +131,7 @@ def _short_sha(sha: str) -> str:
 
 
 def _clean_markup(text: str) -> str:
+    text = _HTML_COMMENT_RE.sub("", text)
     text = _IMG_ALT_RE.sub(lambda m: f"[{m.group(1)}]" if m.group(1) else "", text)
     text = _BREAK_RE.sub("\n", text)
     text = _TAG_RE.sub("", text)
@@ -120,9 +139,12 @@ def _clean_markup(text: str) -> str:
 
 
 def clean_comment_text(body: str) -> str:
-    """Reduce a posted comment to the text a reader sees: no markers, tags or usage guide."""
-    text = _HTML_COMMENT_RE.sub("", body or "")
-    text = _USAGE_GUIDE_RE.sub("", text)
+    """Reduce a posted comment to the text a reader sees: no markers or layout tags.
+
+    Code is found first and left exactly as written, so an HTML comment, tag or entity the
+    author shows inside inline code or a fenced block keeps its meaning.
+    """
+    text = body or ""
     pieces, position = [], 0
     for match in _CODE_RE.finditer(text):
         pieces.append(_clean_markup(text[position:match.start()]))
@@ -136,8 +158,11 @@ def clean_comment_text(body: str) -> str:
 
 
 def _summary_text(body: str) -> str:
-    """A review summary without the lines every summary carries."""
-    lines = [line for line in clean_comment_text(body).splitlines()
+    """A review summary without its usage guide and the lines every summary carries.
+
+    Only the bot's own summaries go through here: the usage guide is a block it appends.
+    """
+    lines = [line for line in clean_comment_text(_USAGE_GUIDE_RE.sub("", body or "")).splitlines()
              if not (len(line) < 100 and any(phrase in line for phrase in _SUMMARY_BOILERPLATE))]
     return _BLANK_LINES_RE.sub("\n\n", "\n".join(lines)).strip()
 
@@ -154,19 +179,28 @@ def _clip(text: str, limit: int) -> str:
         return ""
     if len(text) <= limit:
         return text
-    return text[:max(0, limit - 1)].rstrip() + "…"
+    return text[:max(0, limit - 1)].rstrip() + "\u2026"
 
 
 def _indent(text: str, prefix: str = "  ") -> str:
     return "\n".join(prefix + line if line else line for line in text.splitlines())
 
 
-def _lines_label(finding: PreviousFinding) -> str:
+def _location(finding: PreviousFinding) -> str:
+    if not finding.path:
+        return "(no location)"
     if finding.line_start and finding.line_end and finding.line_end != finding.line_start:
-        return f" lines {finding.line_start}-{finding.line_end}"
+        return f"`{finding.path}` lines {finding.line_start}-{finding.line_end}"
     if finding.line_start or finding.line_end:
-        return f" line {finding.line_start or finding.line_end}"
-    return ""
+        return f"`{finding.path}` line {finding.line_start or finding.line_end}"
+    return f"`{finding.path}`"
+
+
+def _finding_title(finding: PreviousFinding) -> str:
+    text = clean_comment_text(finding.body)
+    match = _TITLE_RE.search(text)
+    title = match.group(1) if match else (text.splitlines() or [""])[0]
+    return _clip(title.strip(), 120)
 
 
 def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
@@ -176,15 +210,9 @@ def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
     parts = [head]
     per_part = max(200, entry_limit // max(1, len(review_round.findings) + 1))
     for finding in review_round.findings:
-        location = f"`{finding.path}`{_lines_label(finding)}" if finding.path else "(no location)"
         state = " (code there has changed since)" if finding.outdated else ""
-        parts.append(f"  - Finding on {location}{state}:")
+        parts.append(f"  - Finding on {_location(finding)}{state}:")
         parts.append(_indent(_clip(clean_comment_text(finding.body), per_part), "    "))
-        for reply in finding.author_replies:
-            reply_text = clean_comment_text(reply)
-            if reply_text:
-                parts.append("    - PR author replied:")
-                parts.append(_indent(_clip(reply_text, per_part), "      "))
     summary = _summary_text(review_round.summary)
     if summary:
         parts.append("  - Review summary:")
@@ -193,52 +221,84 @@ def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
 
 
 def _render_author_comment(comment: AuthorComment, entry_limit: int) -> str:
-    text = _clip(clean_comment_text(comment.body), max(0, entry_limit - 60))
-    return f"- [{_format_time(comment.created_at)}] PR author commented:\n{_indent(text)}"
+    head = f"- [{_format_time(comment.created_at)}] PR author commented:"
+    return f"{head}\n{_indent(_clip(clean_comment_text(comment.body), entry_limit - len(head) - 3))}"
+
+
+def _render_author_reply(reply: AuthorReply, entry_limit: int) -> str:
+    head = f"- [{_format_time(reply.created_at)}] PR author replied to the finding"
+    if reply.finding is not None:
+        head += f" \"{_finding_title(reply.finding)}\" on {_location(reply.finding)}"
+    head += ":"
+    return f"{head}\n{_indent(_clip(clean_comment_text(reply.body), entry_limit - len(head) - 3))}"
+
+
+def _render_header(history: PreviousReviewRounds, limit: int) -> str:
+    """Where the last review stood, in at most `limit` characters.
+
+    The changed-file list is cut to fit, so it can never crowd the history out.
+    """
+    last_sha = history.last_reviewed_sha
+    if not last_sha:
+        return ""
+    line = f"Last reviewed commit: {_short_sha(last_sha)}"
+    if history.head_sha and history.head_sha == last_sha:
+        line += " (no new commits since that review)"
+    elif history.head_sha:
+        line += f"; the PR head is now {_short_sha(history.head_sha)}"
+    header = line + "."
+    changed = history.changed_files_since_last_review
+    if changed is not None and history.head_sha and history.head_sha != last_sha:
+        if not changed:
+            header += "\nNo files changed since that commit."
+        else:
+            prefix, shown = "\nFiles changed since that commit: ", []
+            for index, path in enumerate(changed):
+                rest = len(changed) - index - 1
+                candidate = ", ".join(shown + [f"`{path}`"])
+                tail = f" and {rest} more." if rest else "."
+                if len(header) + len(prefix) + len(candidate) + len(tail) > limit:
+                    break
+                shown.append(f"`{path}`")
+            rest = len(changed) - len(shown)
+            listed = ", ".join(shown)
+            if not shown:
+                listed = f"{len(changed)} files"
+            elif rest:
+                listed += f" and {rest} more"
+            header += f"{prefix}{listed}."
+    return _clip(header, limit)
 
 
 def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: int) -> str:
     """Render earlier rounds as text of at most max_chars characters, or "" if there are none.
 
     The entries are listed oldest first. When they do not fit, the oldest are dropped,
-    since the latest rounds describe the code as it stands.
+    since the latest rounds describe the code as it stands. The header and the omission
+    notice have space set aside up front, so neither can cut into the newest entry.
     """
     if not isinstance(history, PreviousReviewRounds) or not history.rounds or max_chars <= 0:
         return ""
 
-    header_lines = []
-    last_sha = history.last_reviewed_sha
-    if last_sha:
-        line = f"Last reviewed commit: {_short_sha(last_sha)}"
-        if history.head_sha and history.head_sha == last_sha:
-            line += " (no new commits since that review)"
-        elif history.head_sha:
-            line += f"; the PR head is now {_short_sha(history.head_sha)}"
-        header_lines.append(line + ".")
-        changed = history.changed_files_since_last_review
-        if changed is not None and history.head_sha and history.head_sha != last_sha:
-            if changed:
-                shown = ", ".join(f"`{path}`" for path in changed[:_MAX_CHANGED_FILES])
-                more = len(changed) - _MAX_CHANGED_FILES
-                if more > 0:
-                    shown += f" and {more} more"
-                header_lines.append(f"Files changed since that commit: {shown}.")
-            else:
-                header_lines.append("No files changed since that commit.")
-    header = "\n".join(header_lines)
+    header = _render_header(history, max_chars // _HEADER_SHARE)
 
     first_review = min(as_utc(review_round.submitted_at) for review_round in history.rounds)
     events = [(as_utc(review_round.submitted_at), 0, review_round) for review_round in history.rounds]
-    events += [(as_utc(comment.created_at), 1, comment) for comment in history.author_comments
-               if as_utc(comment.created_at) >= first_review]
+    events += [(as_utc(item.created_at), 1, item)
+               for item in list(history.author_comments) + list(history.author_replies)
+               if as_utc(item.created_at) >= first_review]
     events.sort(key=lambda event: (event[0], event[1]))
 
-    budget = max_chars - len(header) - 2
+    budget = max_chars - (len(header) + 2 if header else 0)
+    if len(events) > 1:
+        budget -= min(_NOTICE_RESERVE, budget // 2)
     entry_limit = max(200, max_chars // _ENTRY_SHARE)
     kept = []
     for _, _, event in reversed(events):
         if isinstance(event, PreviousRound):
             text = _render_round(event, entry_limit)
+        elif isinstance(event, AuthorReply):
+            text = _render_author_reply(event, entry_limit)
         else:
             text = _render_author_comment(event, entry_limit)
         if kept and len(text) + 1 > budget:
@@ -253,9 +313,13 @@ def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: i
         return ""
     omitted = len(events) - len(kept)
     body = "\n".join(reversed(kept))
-    if omitted:
-        body = f"({omitted} older entr{'y' if omitted == 1 else 'ies'} omitted for length.)\n{body}"
     rendered = f"{header}\n\n{body}" if header else body
+    if omitted:
+        notice = f"({omitted} older entr{'y' if omitted == 1 else 'ies'} omitted for length.)\n"
+        with_notice = f"{header}\n\n{notice}{body}" if header else f"{notice}{body}"
+        # Said only when it fits: it never displaces the history it summarises.
+        if len(with_notice) <= max_chars:
+            rendered = with_notice
     return _clip(rendered, max_chars)
 
 

@@ -24,7 +24,7 @@ from ..algo.inline_comment_dedup import (KEY_ISSUE_LOCATION_MARKER_RE,
                                          code_fingerprint,
                                          get_inline_comment_store, has_marker)
 from ..algo.language_handler import is_valid_file
-from ..algo.review_rounds import (AuthorComment, PreviousFinding,
+from ..algo.review_rounds import (AuthorComment, AuthorReply, PreviousFinding,
                                   PreviousReviewRounds, PreviousRound, as_utc,
                                   is_bare_review_request)
 from ..algo.types import EDIT_TYPE
@@ -40,7 +40,8 @@ from .git_provider import (MAX_FILES_ALLOWED_FULL, FilePatchInfo, GitProvider,
 
 
 def _next_page_url(headers: dict) -> str:
-    link = headers.get("Link", "")
+    # PyGithub's requester lower-cases response header names; a raw response keeps "Link".
+    link = next((value for name, value in (headers or {}).items() if str(name).lower() == "link"), "")
     if not link:
         return ""
     for part in link.split(","):
@@ -1674,18 +1675,23 @@ class GithubProvider(GitProvider):
 
         A round is a bot review carrying the verdict marker (single-review submission), or the
         persistent review comment on the older path; inline findings are matched to the review
-        they were posted with. Bot content is recognised by its markers and, when the bot's
-        login is known, by that login too, so a marker pasted by someone else is not taken
-        for a past review.
+        they were posted with. Bot content must carry its markers and come from the bot's login,
+        so a marker pasted by someone else is not taken for a past review; when that login is
+        unknown there is no record at all.
         """
         own_login = self._own_login()
+        if not own_login:
+            # Without the bot's login, a marker copied into anyone's comment would pass for a
+            # past review. No record is safer than a forgeable one.
+            get_logger().info("Bot login is unknown; reviewing without earlier rounds")
+            return PreviousReviewRounds()
         author = getattr(getattr(self.pr, "user", None), "login", "") or ""
 
         def _login(item: dict) -> str:
             return (item.get("user") or {}).get("login") or ""
 
         def _is_own(item: dict) -> bool:
-            return not own_login or _login(item) == own_login
+            return _login(item) == own_login
 
         def _is_author(item: dict) -> bool:
             login = _login(item)
@@ -1716,9 +1722,11 @@ class GithubProvider(GitProvider):
             body = comment.get("body") or ""
             if comment_matches_any_identity(body, identities):
                 if _is_own(comment):
-                    # The persistent comment is edited in place, so its last edit is its round.
+                    # The persistent comment is edited in place on every review. It is placed at
+                    # its creation, the first review: placing it at its last edit would date
+                    # the author's replies in between as earlier than any review, and drop them.
                     rounds.append(PreviousRound(
-                        submitted_at=_parse_github_time(comment.get("updated_at") or comment.get("created_at")),
+                        submitted_at=_parse_github_time(comment.get("created_at") or comment.get("updated_at")),
                         summary=body,
                     ))
                 continue
@@ -1732,7 +1740,8 @@ class GithubProvider(GitProvider):
             body = comment.get("body") or ""
             if comment.get("in_reply_to_id"):
                 if _is_author(comment):
-                    replies.append((comment["in_reply_to_id"], body))
+                    replies.append((comment["in_reply_to_id"], body,
+                                    _parse_github_time(comment.get("created_at"))))
                 continue
             if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
                 continue
@@ -1759,20 +1768,23 @@ class GithubProvider(GitProvider):
                 if review_id is not None:
                     rounds_by_review_id[review_id] = review_round
             review_round.findings.append(finding)
-        for in_reply_to, body in replies:
-            finding = findings_by_comment_id.get(in_reply_to)
-            if finding is not None:
-                finding.author_replies.append(body)
+        author_replies = [AuthorReply(body=body, created_at=created_at, finding=findings_by_comment_id[reply_to])
+                          for reply_to, body, created_at in replies if reply_to in findings_by_comment_id]
 
         rounds.sort(key=lambda review_round: as_utc(review_round.submitted_at))
         history = PreviousReviewRounds(rounds=rounds, author_comments=author_comments,
+                                       author_replies=author_replies,
                                        head_sha=self.get_head_commit_sha() or "")
         last_sha = history.last_reviewed_sha
         if rounds and last_sha and history.head_sha and last_sha != history.head_sha:
             try:
                 compare = self.repo_obj.compare(last_sha, history.head_sha)
-                history.changed_files_since_last_review = [
-                    getattr(file, "filename", "") for file in compare.files if getattr(file, "filename", "")]
+                # GitHub compares from the merge base. That is the change since the last review
+                # only when the reviewed commit is an ancestor of the head ("ahead"); after a
+                # rebase or a reset ("diverged", "behind") it would hide what was rewritten.
+                if getattr(compare, "status", None) == "ahead":
+                    history.changed_files_since_last_review = [
+                        getattr(file, "filename", "") for file in compare.files if getattr(file, "filename", "")]
             except Exception as e:
                 # A force-push can leave the last reviewed commit unreachable from the head.
                 get_logger().info(f"Could not list files changed since the last review, error: {e}")
