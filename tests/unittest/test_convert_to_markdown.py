@@ -149,6 +149,18 @@ class TestConvertToMarkdown:
         summary_end = output.index('</summary>')
         assert output.index('<strong>Suggested fix:</strong> Return early when `items` is empty.') > summary_end
 
+    def test_suggested_fix_kept_when_lines_exist_but_link_is_empty(self):
+        git_provider = Mock()
+        git_provider.get_line_link.return_value = ''
+        files = [FilePatchInfo(base_file='', head_file='\n'.join(f'line{i}' for i in range(1, 40)),
+                               patch='', filename='src/utils.py')]
+
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Return early.'), git_provider=git_provider, files=files)
+
+        assert '<details>' not in output
+        assert '<strong>Suggested fix:</strong> Return early.' in output
+
     def test_suggested_fix_renders_without_a_line_link(self):
         output = convert_to_markdown_v2(self._issue(suggested_fix='Return early.'), gfm_supported=False)
 

@@ -496,9 +496,11 @@ def convert_to_markdown_v2(output_data: dict,
                         else:
                             reference_link = None
 
+                        fix_in_details = False
                         if gfm_supported:
                             if reference_link is not None and len(reference_link) > 0:
                                 if relevant_lines_str:
+                                    fix_in_details = True
                                     # The fix goes below </summary>, never inside it: markdown in a
                                     # <summary> does not render and a stray fence breaks the block.
                                     fix_str = (f"<strong>Suggested fix:</strong> {suggested_fix}\n\n"
@@ -508,7 +510,7 @@ def convert_to_markdown_v2(output_data: dict,
                                     issue_str = f"{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a><br>{issue_content}"
                             else:
                                 issue_str = f"{severity_badge}<strong>{issue_header}</strong><br>{issue_content}"
-                            if suggested_fix and not relevant_lines_str:
+                            if suggested_fix and not fix_in_details:
                                 issue_str += f"\n\n<strong>Suggested fix:</strong> {suggested_fix}"
                         else:
                             if reference_link is not None and len(reference_link) > 0:
