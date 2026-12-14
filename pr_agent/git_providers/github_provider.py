@@ -19,10 +19,14 @@ from starlette_context import context
 
 from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import extract_hunk_headers
-from ..algo.inline_comment_dedup import (body_fingerprint, body_with_markers,
+from ..algo.inline_comment_dedup import (KEY_ISSUE_LOCATION_MARKER_RE,
+                                         body_fingerprint, body_with_markers,
                                          code_fingerprint,
                                          get_inline_comment_store, has_marker)
 from ..algo.language_handler import is_valid_file
+from ..algo.review_rounds import (AuthorComment, PreviousFinding,
+                                  PreviousReviewRounds, PreviousRound, as_utc,
+                                  is_bare_review_request)
 from ..algo.types import EDIT_TYPE
 from ..algo.utils import (Range, clip_tokens, comment_matches_any_identity,
                           find_line_number_of_relevant_line_in_file,
@@ -44,6 +48,16 @@ def _next_page_url(headers: dict) -> str:
         if match:
             return match.group(1)
     return ""
+
+
+def _parse_github_time(value) -> Optional[datetime]:
+    """A GitHub API timestamp ("2026-12-10T09:00:00Z") as an aware datetime, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 VERDICT_MARKER = "<!-- pr-agent-review-verdict"
@@ -1630,6 +1644,139 @@ class GithubProvider(GitProvider):
         except Exception as e:
             get_logger().exception(f"Failed to auto-approve, error: {e}")
             return False
+
+    def _own_login(self) -> str:
+        """Login this bot posts as: the configured App bot user, else the token's user."""
+        bot_user = get_settings().get("github_app.bot_user", "") or ""
+        if bot_user:
+            return bot_user
+        try:
+            return self.get_user_id() or ""
+        except Exception:
+            return ""
+
+    def _list_pr_json(self, url: str) -> list:
+        """Every item of a paginated GitHub list endpoint, as the JSON dicts GitHub sent.
+
+        PyGithub builds list items lazily, so reading a field the list payload left unset
+        (e.g. in_reply_to_id on a top-level comment, or raw_data) costs one request per item.
+        """
+        items = []
+        url = f"{url}{'&' if '?' in url else '?'}per_page=100"
+        while url:
+            headers, data = self.pr._requester.requestJsonAndCheck("GET", url)
+            items.extend(item for item in (data or []) if isinstance(item, dict))
+            url = _next_page_url(headers or {})
+        return items
+
+    def get_previous_review_rounds(self) -> PreviousReviewRounds:
+        """This bot's earlier reviews of the PR, their inline findings, and the author's replies.
+
+        A round is a bot review carrying the verdict marker (single-review submission), or the
+        persistent review comment on the older path; inline findings are matched to the review
+        they were posted with. Bot content is recognised by its markers and, when the bot's
+        login is known, by that login too, so a marker pasted by someone else is not taken
+        for a past review.
+        """
+        own_login = self._own_login()
+        author = getattr(getattr(self.pr, "user", None), "login", "") or ""
+
+        def _login(item: dict) -> str:
+            return (item.get("user") or {}).get("login") or ""
+
+        def _is_own(item: dict) -> bool:
+            return not own_login or _login(item) == own_login
+
+        def _is_author(item: dict) -> bool:
+            login = _login(item)
+            return bool(author) and login == author and login != own_login
+
+        pr_api_url = f"{self.base_url}/repos/{self.repo}/pulls/{self.pr_num}"
+        issue_api_url = f"{self.base_url}/repos/{self.repo}/issues/{self.pr_num}"
+
+        rounds_by_review_id = {}
+        rounds = []
+        for review in self._list_pr_json(f"{pr_api_url}/reviews"):
+            body = review.get("body") or ""
+            match = VERDICT_MARKER_RE.search(body)
+            if not match or not _is_own(review):
+                continue
+            review_round = PreviousRound(
+                submitted_at=_parse_github_time(review.get("submitted_at")),
+                commit_sha=match.group(1) or review.get("commit_id") or "",
+                summary=body,
+            )
+            rounds.append(review_round)
+            if review.get("id") is not None:
+                rounds_by_review_id[review["id"]] = review_round
+
+        identities = get_pr_review_comment_identifiers(full=True, incremental=True)
+        author_comments = []
+        for comment in self._list_pr_json(f"{issue_api_url}/comments"):
+            body = comment.get("body") or ""
+            if comment_matches_any_identity(body, identities):
+                if _is_own(comment):
+                    # The persistent comment is edited in place, so its last edit is its round.
+                    rounds.append(PreviousRound(
+                        submitted_at=_parse_github_time(comment.get("updated_at") or comment.get("created_at")),
+                        summary=body,
+                    ))
+                continue
+            if _is_author(comment) and not is_bare_review_request(body):
+                author_comments.append(AuthorComment(
+                    body=body, created_at=_parse_github_time(comment.get("created_at"))))
+
+        findings_by_comment_id = {}
+        replies = []
+        for comment in self._list_pr_json(f"{pr_api_url}/comments"):
+            body = comment.get("body") or ""
+            if comment.get("in_reply_to_id"):
+                if _is_author(comment):
+                    replies.append((comment["in_reply_to_id"], body))
+                continue
+            if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
+                continue
+            line_end = comment.get("original_line") or comment.get("line")
+            line_start = comment.get("original_start_line") or comment.get("start_line") or line_end
+            finding = PreviousFinding(
+                path=comment.get("path") or "",
+                body=body,
+                line_start=line_start,
+                line_end=line_end,
+                # GitHub drops the diff position of a comment whose lines have since changed.
+                outdated=comment.get("position") is None,
+            )
+            findings_by_comment_id[comment.get("id")] = finding
+            review_id = comment.get("pull_request_review_id")
+            review_round = rounds_by_review_id.get(review_id)
+            if review_round is None:
+                # Posted outside a verdict review (the older publishing path): its own round.
+                review_round = PreviousRound(
+                    submitted_at=_parse_github_time(comment.get("created_at")),
+                    commit_sha=comment.get("original_commit_id") or "",
+                )
+                rounds.append(review_round)
+                if review_id is not None:
+                    rounds_by_review_id[review_id] = review_round
+            review_round.findings.append(finding)
+        for in_reply_to, body in replies:
+            finding = findings_by_comment_id.get(in_reply_to)
+            if finding is not None:
+                finding.author_replies.append(body)
+
+        rounds.sort(key=lambda review_round: as_utc(review_round.submitted_at))
+        history = PreviousReviewRounds(rounds=rounds, author_comments=author_comments,
+                                       head_sha=self.get_head_commit_sha() or "")
+        last_sha = history.last_reviewed_sha
+        if rounds and last_sha and history.head_sha and last_sha != history.head_sha:
+            try:
+                compare = self.repo_obj.compare(last_sha, history.head_sha)
+                history.changed_files_since_last_review = [
+                    getattr(file, "filename", "") for file in compare.files if getattr(file, "filename", "")]
+            except Exception as e:
+                # A force-push can leave the last reviewed commit unreachable from the head.
+                get_logger().info(f"Could not list files changed since the last review, error: {e}")
+        return history
 
     def get_inline_comment_bodies(self) -> list[str]:
         """Bodies of every inline (review) comment currently on the PR."""

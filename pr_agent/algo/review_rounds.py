@@ -1,0 +1,287 @@
+"""Memory of earlier review rounds on the same PR, for the reviewer prompt.
+
+Every /review used to be judged fresh, so a re-review had no record of what earlier
+rounds asked for or of what the author answered. It could re-raise a finding the author
+had declined with a reason, or ask to undo a change that an earlier round requested.
+
+A provider that can read its own past reviews returns them as PreviousReviewRounds
+(see GitProvider.get_previous_review_rounds). This module renders that record as a
+bounded block of text for the `previous_rounds` prompt variable. The newest entries are
+kept when the record does not fit.
+"""
+
+from __future__ import annotations
+
+import datetime
+import html
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+from pr_agent.config_loader import get_settings
+from pr_agent.log import get_logger
+
+DEFAULT_MAX_CHARS = 16000
+# One entry may take at most this share of the budget, so a single long summary cannot
+# push every other round out.
+_ENTRY_SHARE = 3
+_MAX_CHANGED_FILES = 30
+
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usage guide.*?</details>",
+                             re.DOTALL | re.IGNORECASE)
+_IMG_ALT_RE = re.compile(r"<img\b[^>]*\balt=\"([^\"]*)\"[^>]*>", re.IGNORECASE)
+_BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|tr|li|h\d|details|summary|table)>", re.IGNORECASE)
+# Only the layout tags review comments are built from: a bare "<...>" in prose (List<String>)
+# is content, not markup.
+_TAG_RE = re.compile(r"</?(?:a|b|strong|em|i|sub|sup|span|div|p|br|hr|img|details|summary|table|thead|tbody|"
+                     r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)\b[^>]*>", re.IGNORECASE)
+# Code is shown as written: fenced blocks and inline code spans are not cleaned.
+_CODE_RE = re.compile(r"(^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\2[ \t]*$|`[^`\n]+`)", re.DOTALL | re.MULTILINE)
+# Lines every review summary carries; they say nothing about this PR.
+_SUMMARY_BOILERPLATE = ("PR Reviewer Guide", "Here are some key observations to aid the review process",
+                        "PR contains tests", "No relevant tests", "No security concerns identified")
+_BLANK_LINES_RE = re.compile(r"\n\s*\n(?:\s*\n)+")
+_MENTION_OR_COMMAND_RE = re.compile(r"(?:^|(?<=\s))(?:@[\w.\-\[\]]+|/\w[\w\-]*)")
+# What remains of a comment that only asked for a review, once mentions and slash commands
+# are gone. Such a comment carries no reasoning for the reviewer to weigh.
+_BARE_REQUEST_WORDS = {"", "review", "re review", "rereview", "please review", "review please",
+                       "review again", "please", "again", "ptal"}
+
+
+@dataclass
+class PreviousFinding:
+    """One finding an earlier round posted as an inline comment."""
+    path: str
+    body: str
+    line_start: Optional[int] = None
+    line_end: Optional[int] = None
+    # The code under the comment has changed since it was posted.
+    outdated: bool = False
+    author_replies: list = field(default_factory=list)
+
+
+@dataclass
+class PreviousRound:
+    """One earlier review: its summary and the inline findings that came with it."""
+    submitted_at: Optional[datetime.datetime] = None
+    commit_sha: str = ""
+    summary: str = ""
+    findings: list = field(default_factory=list)
+
+
+@dataclass
+class AuthorComment:
+    """A top-level comment the PR author posted after the first review."""
+    body: str
+    created_at: Optional[datetime.datetime] = None
+
+
+@dataclass
+class PreviousReviewRounds:
+    rounds: list = field(default_factory=list)
+    author_comments: list = field(default_factory=list)
+    head_sha: str = ""
+    # None when unknown (no earlier commit, or the provider could not compare).
+    changed_files_since_last_review: Optional[list] = None
+
+    @property
+    def last_reviewed_sha(self) -> str:
+        for review_round in reversed(self.rounds):
+            if review_round.commit_sha:
+                return review_round.commit_sha
+        return ""
+
+
+def as_utc(value) -> datetime.datetime:
+    """Comparable UTC time; a missing time sorts first."""
+    if not isinstance(value, datetime.datetime):
+        return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    if value.tzinfo is None:
+        return value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc)
+
+
+def _format_time(value) -> str:
+    if not isinstance(value, datetime.datetime):
+        return "unknown time"
+    return as_utc(value).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _short_sha(sha: str) -> str:
+    return (sha or "")[:8]
+
+
+def _clean_markup(text: str) -> str:
+    text = _IMG_ALT_RE.sub(lambda m: f"[{m.group(1)}]" if m.group(1) else "", text)
+    text = _BREAK_RE.sub("\n", text)
+    text = _TAG_RE.sub("", text)
+    return html.unescape(text).replace("\u00a0", " ")
+
+
+def clean_comment_text(body: str) -> str:
+    """Reduce a posted comment to the text a reader sees: no markers, tags or usage guide."""
+    text = _HTML_COMMENT_RE.sub("", body or "")
+    text = _USAGE_GUIDE_RE.sub("", text)
+    pieces, position = [], 0
+    for match in _CODE_RE.finditer(text):
+        pieces.append(_clean_markup(text[position:match.start()]))
+        pieces.append(match.group(0))
+        position = match.end()
+    pieces.append(_clean_markup(text[position:]))
+    text = "".join(pieces)
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    text = _BLANK_LINES_RE.sub("\n\n", text)
+    return text.strip()
+
+
+def _summary_text(body: str) -> str:
+    """A review summary without the lines every summary carries."""
+    lines = [line for line in clean_comment_text(body).splitlines()
+             if not (len(line) < 100 and any(phrase in line for phrase in _SUMMARY_BOILERPLATE))]
+    return _BLANK_LINES_RE.sub("\n\n", "\n".join(lines)).strip()
+
+
+def is_bare_review_request(body: str) -> bool:
+    """True for a comment that only asks for a review and explains nothing."""
+    text = _MENTION_OR_COMMAND_RE.sub(" ", clean_comment_text(body))
+    words = re.sub(r"[\W_]+", " ", text).strip().lower()
+    return words in _BARE_REQUEST_WORDS
+
+
+def _clip(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 1)].rstrip() + "…"
+
+
+def _indent(text: str, prefix: str = "  ") -> str:
+    return "\n".join(prefix + line if line else line for line in text.splitlines())
+
+
+def _lines_label(finding: PreviousFinding) -> str:
+    if finding.line_start and finding.line_end and finding.line_end != finding.line_start:
+        return f" lines {finding.line_start}-{finding.line_end}"
+    if finding.line_start or finding.line_end:
+        return f" line {finding.line_start or finding.line_end}"
+    return ""
+
+
+def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
+    sha = _short_sha(review_round.commit_sha)
+    head = f"- [{_format_time(review_round.submitted_at)}] Review round"
+    head += f" on commit {sha}:" if sha else ":"
+    parts = [head]
+    per_part = max(200, entry_limit // max(1, len(review_round.findings) + 1))
+    for finding in review_round.findings:
+        location = f"`{finding.path}`{_lines_label(finding)}" if finding.path else "(no location)"
+        state = " (code there has changed since)" if finding.outdated else ""
+        parts.append(f"  - Finding on {location}{state}:")
+        parts.append(_indent(_clip(clean_comment_text(finding.body), per_part), "    "))
+        for reply in finding.author_replies:
+            reply_text = clean_comment_text(reply)
+            if reply_text:
+                parts.append("    - PR author replied:")
+                parts.append(_indent(_clip(reply_text, per_part), "      "))
+    summary = _summary_text(review_round.summary)
+    if summary:
+        parts.append("  - Review summary:")
+        parts.append(_indent(_clip(summary, per_part), "    "))
+    return _clip("\n".join(parts), entry_limit)
+
+
+def _render_author_comment(comment: AuthorComment, entry_limit: int) -> str:
+    text = _clip(clean_comment_text(comment.body), max(0, entry_limit - 60))
+    return f"- [{_format_time(comment.created_at)}] PR author commented:\n{_indent(text)}"
+
+
+def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: int) -> str:
+    """Render earlier rounds as text of at most max_chars characters, or "" if there are none.
+
+    The entries are listed oldest first. When they do not fit, the oldest are dropped,
+    since the latest rounds describe the code as it stands.
+    """
+    if not isinstance(history, PreviousReviewRounds) or not history.rounds or max_chars <= 0:
+        return ""
+
+    header_lines = []
+    last_sha = history.last_reviewed_sha
+    if last_sha:
+        line = f"Last reviewed commit: {_short_sha(last_sha)}"
+        if history.head_sha and history.head_sha == last_sha:
+            line += " (no new commits since that review)"
+        elif history.head_sha:
+            line += f"; the PR head is now {_short_sha(history.head_sha)}"
+        header_lines.append(line + ".")
+        changed = history.changed_files_since_last_review
+        if changed is not None and history.head_sha and history.head_sha != last_sha:
+            if changed:
+                shown = ", ".join(f"`{path}`" for path in changed[:_MAX_CHANGED_FILES])
+                more = len(changed) - _MAX_CHANGED_FILES
+                if more > 0:
+                    shown += f" and {more} more"
+                header_lines.append(f"Files changed since that commit: {shown}.")
+            else:
+                header_lines.append("No files changed since that commit.")
+    header = "\n".join(header_lines)
+
+    first_review = min(as_utc(review_round.submitted_at) for review_round in history.rounds)
+    events = [(as_utc(review_round.submitted_at), 0, review_round) for review_round in history.rounds]
+    events += [(as_utc(comment.created_at), 1, comment) for comment in history.author_comments
+               if as_utc(comment.created_at) >= first_review]
+    events.sort(key=lambda event: (event[0], event[1]))
+
+    budget = max_chars - len(header) - 2
+    entry_limit = max(200, max_chars // _ENTRY_SHARE)
+    kept = []
+    for _, _, event in reversed(events):
+        if isinstance(event, PreviousRound):
+            text = _render_round(event, entry_limit)
+        else:
+            text = _render_author_comment(event, entry_limit)
+        if kept and len(text) + 1 > budget:
+            break
+        text = _clip(text, budget)
+        if not text:
+            break
+        kept.append(text)
+        budget -= len(text) + 1
+
+    if not kept:
+        return ""
+    omitted = len(events) - len(kept)
+    body = "\n".join(reversed(kept))
+    if omitted:
+        body = f"({omitted} older entr{'y' if omitted == 1 else 'ies'} omitted for length.)\n{body}"
+    rendered = f"{header}\n\n{body}" if header else body
+    return _clip(rendered, max_chars)
+
+
+def get_previous_rounds(git_provider) -> str:
+    """The `previous_rounds` prompt variable: earlier rounds on this PR, or "".
+
+    Never raises: memory of earlier rounds improves a review but must not block one.
+    """
+    try:
+        max_chars = int(get_settings().pr_reviewer.get("previous_rounds_max_chars", DEFAULT_MAX_CHARS))
+    except (TypeError, ValueError):
+        max_chars = DEFAULT_MAX_CHARS
+    if max_chars <= 0:
+        return ""
+    try:
+        # The record is made of PR comments: a provider that cannot read them has none.
+        if not git_provider.is_supported("get_issue_comments"):
+            return ""
+        history = git_provider.get_previous_review_rounds()
+    except NotImplementedError:
+        return ""
+    except Exception as e:
+        get_logger().warning(f"Failed to read earlier review rounds, reviewing without them, error: {e}")
+        return ""
+    try:
+        return render_previous_rounds(history, max_chars)
+    except Exception as e:
+        get_logger().warning(f"Failed to render earlier review rounds, reviewing without them, error: {e}")
+        return ""

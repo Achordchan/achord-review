@@ -26,6 +26,7 @@ from pr_agent.algo.publish_lock import publish_lock
 from pr_agent.algo.related_files import collect_related_files, render_related_files
 from pr_agent.algo.repo_context import build_repo_context
 from pr_agent.algo.review_parser import recover_missing_review_wrapper
+from pr_agent.algo.review_rounds import get_previous_rounds
 from pr_agent.algo.run_details import get_run_details, init_run_details
 from pr_agent.algo.skills_loader import get_skills_context
 from pr_agent.algo.token_handler import TokenHandler
@@ -407,6 +408,9 @@ class PRReviewer:
             "skills_context": get_skills_context(),
             "repo_context": build_repo_context(self.git_provider),
             "related_files": "",  # filled in once the diff is known (see _prepare_prediction)
+            # Earlier rounds on this PR and the author's replies, so a re-review does not
+            # contradict them. Set here, before TokenHandler, so it counts against the budget.
+            "previous_rounds": get_previous_rounds(self.git_provider),
             "commit_messages_str": self.git_provider.get_commit_messages(),
             "custom_labels": "",
             "enable_custom_labels": get_settings().config.enable_custom_labels,
