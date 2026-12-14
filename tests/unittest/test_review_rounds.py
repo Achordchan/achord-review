@@ -564,10 +564,12 @@ class TestRendering:
         "<!--" * 30000,
         "<b" * 30000 + "`" * 30000,
         "<img alt=\"" * 20000,
+        "<img " + "alt=\"x\" " * 8000,
         "\\" * 20000 + "`" + "\\`" * 20000,
         "**" * 30000,
     ], ids=["long-unmatched-backtick-fence", "many-short-tilde-lines", "unclosed-comments",
-            "unclosed-tags-and-backticks", "unclosed-img-alt", "escaped-backticks", "unmatched-bold"])
+            "unclosed-tags-and-backticks", "unclosed-img-alt", "unclosed-img-many-alts", "escaped-backticks",
+            "unmatched-bold"])
     def test_malformed_markup_is_cleaned_in_linear_time(self, body):
         import time
         started = time.monotonic()
@@ -715,6 +717,32 @@ class TestGating:
         text = get_previous_rounds(_NoHistoryProvider(history=history))
         assert text and len(TokenEncoder.get_token_encoder().encode(text)) <= 2000 // 4
         assert "不修" in text  # the newest entries are what is kept
+
+    def test_record_fits_the_smallest_fallback_window(self, max_chars, monkeypatch):
+        from pr_agent.algo import utils as algo_utils
+        from pr_agent.algo.token_handler import TokenEncoder
+
+        max_chars(16000)
+        settings = get_settings()
+        original = (settings.config.model, settings.config.fallback_models)
+        settings.set("config.model", "big-model")
+        settings.set("config.fallback_models", ["small-model", "unknown-model"])
+        windows = {"big-model": 200_000, "small-model": 2000}
+
+        def window(model):
+            if model not in windows:
+                raise Exception("model not in MAX_TOKENS")
+            return windows[model]
+        monkeypatch.setattr(algo_utils, "get_max_tokens", window)
+        history = _history(3, body_len=40)
+        history.author_comments = [AuthorComment("不修：" + "日志行 \\x00 #%$ " * 400, _t(10 + i)) for i in range(4)]
+        try:
+            text = get_previous_rounds(_NoHistoryProvider(history=history))
+        finally:
+            settings.set("config.model", original[0])
+            settings.set("config.fallback_models", original[1])
+        # Sized for the small fallback; the unknown one is skipped, not fatal.
+        assert text and len(TokenEncoder.get_token_encoder().encode(text)) <= 2000 // 4
 
     def test_unknown_model_window_disables_the_record(self, max_chars, monkeypatch):
         from pr_agent.algo import utils as algo_utils

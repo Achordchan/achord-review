@@ -37,11 +37,16 @@ _USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usa
                              re.DOTALL | re.IGNORECASE)
 # The tag patterns stop at the next "<", so an unclosed tag costs a scan to the next tag, not
 # to the end of the text: repeated unclosed tags stay linear.
-_IMG_ALT_RE = re.compile(r"<img\b[^<>]*?\balt=\"([^\"<>]*)\"[^<>]*>", re.IGNORECASE)
+# The whole tag is matched first and its alt text read from that match alone, so a tag with
+# many alt candidates and no closing ">" is scanned once, not once per candidate.
+_IMG_TAG_RE = re.compile(r"<img\b[^<>]*>", re.IGNORECASE)
+_ALT_ATTR_RE = re.compile(r"\balt=\"([^\"<>]*)\"", re.IGNORECASE)
 _BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|tr|li|h\d|details|summary|table)>", re.IGNORECASE)
 # Only the layout tags review comments are built from: a bare "<...>" in prose (List<String>)
 # is content, not markup.
-# The tag name must end at whitespace, "/" or ">", as in HTML: Result<A, B> is a type.
+# The tag name must end at whitespace, "/" or ">", as in HTML: Result<A, B> is a type. A
+# generic whose one-letter parameter is followed by a space (Foo<B extends X>) still reads
+# as a tag: that ambiguity remains.
 _TAG_RE = re.compile(r"</?(?:a|b|strong|em|i|sub|sup|span|div|p|br|hr|img|details|summary|table|thead|tbody|"
                      r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)(?=[\s/>])[^<>]*>", re.IGNORECASE)
 # A line that opens or closes a fenced code block. Matched one line at a time, so a long
@@ -156,7 +161,7 @@ def _short_sha(sha: str) -> str:
 
 
 def _clean_markup(text: str) -> str:
-    text = _IMG_ALT_RE.sub(lambda m: f"[{m.group(1)}]" if m.group(1) else "", text)
+    text = _IMG_TAG_RE.sub(_image_alt_text, text)
     text = _BREAK_RE.sub("\n", text)
     text = _TAG_RE.sub("", text)
     return html.unescape(text).replace("\u00a0", " ")
@@ -254,6 +259,11 @@ def _visible_pieces(text: str) -> list:
         if not in_comment:
             pieces.append(("prose", line[start:] + "\n"))
     return pieces
+
+
+def _image_alt_text(match: re.Match) -> str:
+    alt = _ALT_ATTR_RE.search(match.group(0))
+    return f"[{alt.group(1)}]" if alt and alt.group(1) else ""
 
 
 def _escaped(line: str, position: int, start: int) -> bool:
@@ -530,6 +540,27 @@ def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: i
     return _clip(rendered, max_chars)
 
 
+def _smallest_model_window() -> int:
+    """The smallest input window among the review model and its fallbacks.
+
+    The record is rendered once, before any model is tried, so it must fit whichever model
+    ends up answering. A fallback whose window is unknown cannot be called either, so it is
+    skipped; with no known window at all this raises and the record is left out.
+    """
+    from pr_agent.algo.pr_processing import _get_all_models
+    from pr_agent.algo.utils import ModelType, get_max_tokens
+
+    windows = []
+    for model in _get_all_models(ModelType.REGULAR):
+        try:
+            windows.append(get_max_tokens(model))
+        except Exception:
+            continue
+    if not windows:
+        raise ValueError("no review model has a known input window")
+    return min(windows)
+
+
 def _render_within_model_window(history, max_chars: int) -> str:
     """Render within max_chars and within the model-window share, shrinking the cap to fit.
 
@@ -537,9 +568,8 @@ def _render_within_model_window(history, max_chars: int) -> str:
     measured and, if it is over, rendered again at a proportionally smaller cap.
     """
     from pr_agent.algo.token_handler import TokenEncoder
-    from pr_agent.algo.utils import get_max_tokens
 
-    token_cap = get_max_tokens(get_settings().config.model) // _MODEL_WINDOW_SHARE
+    token_cap = _smallest_model_window() // _MODEL_WINDOW_SHARE
     encoder = TokenEncoder.get_token_encoder()
     text = render_previous_rounds(history, max_chars)
     for _ in range(8):
