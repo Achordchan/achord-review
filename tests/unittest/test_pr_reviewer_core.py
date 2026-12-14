@@ -13,7 +13,7 @@ from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import PRReviewHeader, PRReviewIdentity
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.azuredevops_provider import AzureDevopsProvider
-from pr_agent.tools.pr_reviewer import PRReviewer
+from pr_agent.tools.pr_reviewer import PRReviewer, _drop_suggested_fixes
 
 
 def _make_reviewer(git_provider=None):
@@ -275,6 +275,18 @@ def test_suggested_fix_follows_the_opt_out_setting(enabled):
     assert ("Do the thing." in review) is enabled
     issue = reviewer.review_data["review"]["key_issues_to_review"][0]
     assert ("suggested_fix" in issue) is enabled
+
+
+@pytest.mark.parametrize("issues", [True, 3, "No", None, [{"suggested_fix": "x"}, "stray", 7]])
+def test_drop_suggested_fixes_tolerates_malformed_findings(issues):
+    review = {"key_issues_to_review": issues}
+
+    _drop_suggested_fixes(review)
+
+    if isinstance(issues, list):
+        assert review["key_issues_to_review"] == [{}, "stray", 7]
+    else:
+        assert review["key_issues_to_review"] == issues
 
 
 def test_inline_key_issue_without_suggested_fix_has_no_label():

@@ -75,6 +75,16 @@ _AUDIT_BACKGROUND_TASKS: set[asyncio.Task] = set()
 _AUDIT_START_TASKS: dict[str, asyncio.Task] = {}
 
 
+def _drop_suggested_fixes(review: dict) -> None:
+    """Remove ``suggested_fix`` from every finding; malformed (non-list) findings are left as-is."""
+    issues = review.get("key_issues_to_review")
+    if not isinstance(issues, list):
+        return
+    for issue in issues:
+        if isinstance(issue, dict):
+            issue.pop("suggested_fix", None)
+
+
 VERDICT_REASON_PREFIX = "**Verdict:** "
 VERDICT_EVENT_TO_STATE = {"APPROVE": "APPROVED",
                           "REQUEST_CHANGES": "CHANGES_REQUESTED",
@@ -909,9 +919,7 @@ class PRReviewer:
         if not get_settings().pr_reviewer.get("require_suggested_fix", False):
             # The setting is an opt-out for the output too, not only for the prompt: a custom
             # prompt or a model that volunteers the field must not bring it back.
-            for issue in data["review"].get("key_issues_to_review") or []:
-                if isinstance(issue, dict):
-                    issue.pop("suggested_fix", None)
+            _drop_suggested_fixes(data["review"])
 
         github_action_output(data, 'review')
         self.review_data = data

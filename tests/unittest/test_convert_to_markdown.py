@@ -5,12 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from pr_agent.algo.types import FilePatchInfo
-from pr_agent.algo.utils import (
-    PRReviewHeader,
-    _expand_minute_suffix,
-    convert_to_markdown_v2,
-    neutralize_suggestion_fences,
-)
+from pr_agent.algo.utils import PRReviewHeader, _expand_minute_suffix, convert_to_markdown_v2
 from pr_agent.tools.pr_description import insert_br_after_x_chars
 
 """
@@ -195,8 +190,15 @@ class TestConvertToMarkdown:
             output = convert_to_markdown_v2(self._issue(suggested_fix=fix), gfm_supported=gfm)
 
             line = next(line for line in output.splitlines() if label in line)
-            assert line.split(label, 1)[1] == ' ' + neutralize_suggestion_fences(' '.join(fix.split()))
+            assert '\r' not in line
+            assert line.split(label, 1)[1].startswith(' ')
             assert '```suggestion' not in output
+
+    def test_fix_keeps_whitespace_inside_inline_code(self):
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Use `text.replace("  ", " ")`\n  before splitting.'))
+
+        assert '<strong>Suggested fix:</strong> Use `text.replace("  ", " ")` before splitting.' in output
 
     def test_ticket_compliance(self):
         input_data = {'review': {

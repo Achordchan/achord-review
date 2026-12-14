@@ -251,6 +251,10 @@ def _expand_minute_suffix(text: str) -> str:
 _SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 
 
+# Every line ending Markdown recognises, so a fix rendered on one line truly stays on one line.
+_LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
+
+
 def neutralize_suggestion_fences(text: str) -> str:
     return _SUGGESTION_FENCE_RE.sub("```text", text)
 
@@ -259,12 +263,13 @@ def format_suggested_fix(value, html: bool = False) -> str:
     """Return a finding's labelled suggested fix ready to append, or "" when the model gave none.
 
     The prompt asks for at most three sentences with no code blocks, and the fix is rendered as
-    exactly that: one line, whitespace collapsed. On a single line after the label no fence, list
-    or quote can open, so a malformed fix can never swallow the rest of the review.
+    exactly that: one line. On a single line after the label no fence, list or quote can open,
+    so a malformed fix can never swallow the rest of the review. Only line breaks become spaces;
+    other whitespace is kept, since inline code such as `replace("  ", " ")` depends on it.
     """
     if not isinstance(value, str):
         return ""
-    fix = neutralize_suggestion_fences(" ".join(value.split()))
+    fix = neutralize_suggestion_fences(_LINE_BREAK_RE.sub(" ", value.strip()))
     if not fix:
         return ""
     label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"
