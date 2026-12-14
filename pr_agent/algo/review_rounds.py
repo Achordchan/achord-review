@@ -32,25 +32,24 @@ _NOTICE_RESERVE = 48
 
 _USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usage guide.*?</details>",
                              re.DOTALL | re.IGNORECASE)
-_IMG_ALT_RE = re.compile(r"<img\b[^>]*\balt=\"([^\"]*)\"[^>]*>", re.IGNORECASE)
+# The tag patterns stop at the next "<", so an unclosed tag costs a scan to the next tag, not
+# to the end of the text: repeated unclosed tags stay linear.
+_IMG_ALT_RE = re.compile(r"<img\b[^<>]*?\balt=\"([^\"<>]*)\"[^<>]*>", re.IGNORECASE)
 _BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|tr|li|h\d|details|summary|table)>", re.IGNORECASE)
 # Only the layout tags review comments are built from: a bare "<...>" in prose (List<String>)
 # is content, not markup.
 _TAG_RE = re.compile(r"</?(?:a|b|strong|em|i|sub|sup|span|div|p|br|hr|img|details|summary|table|thead|tbody|"
-                     r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)\b[^>]*>", re.IGNORECASE)
-# One left-to-right scan over the constructs that decide what a reader sees: whichever
-# starts first wins, as in Markdown. Code (fenced blocks, inline spans) is shown as written;
-# an HTML comment is hidden - including one that contains backticks.
-_SEGMENT_RE = re.compile(
-    r"(?P<fence>^[ \t]*(?P<mark>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=mark)[ \t]*$)"
-    r"|(?P<span>`[^`\n]+`)"
-    r"|(?P<comment><!--.*?-->)",
-    re.DOTALL | re.MULTILINE)
+                     r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)\b[^<>]*>", re.IGNORECASE)
+# A line that opens or closes a fenced code block. Matched one line at a time, so a long
+# unmatched fence costs one pass, never a rescan.
+_FENCE_LINE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+# Characters that end a line somewhere: a value embedded in a heading must not contain one,
+# or it could start a line of its own.
+_LINE_BREAKS_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 # Lines every review summary carries; they say nothing about this PR.
 _SUMMARY_BOILERPLATE = ("PR Reviewer Guide", "Here are some key observations to aid the review process",
                         "PR contains tests", "No relevant tests", "No security concerns identified")
-_TITLE_RE = re.compile(r"\*\*(.+?)\*\*")
-_BLANK_LINES_RE = re.compile(r"\n\s*\n(?:\s*\n)+")
+_TITLE_RE = re.compile(r"\*\*([^*\n]{1,300})\*\*")
 _MENTION_OR_COMMAND_RE = re.compile(r"(?:^|(?<=\s))(?:@[\w.\-\[\]]+|/\w[\w\-]*)")
 # What remains of a comment that only asked for a review, once mentions and slash commands
 # are gone. Such a comment carries no reasoning for the reviewer to weigh.
@@ -117,10 +116,15 @@ class PreviousReviewRounds:
 
     @property
     def last_reviewed_sha(self) -> str:
-        for review_round in reversed(self.rounds):
-            if review_round.commit_sha:
-                return review_round.commit_sha
-        return ""
+        """The commit the latest round reviewed, or "" when that round names none.
+
+        An older round's commit is never substituted: changes since it would include code
+        the latest round already reviewed.
+        """
+        if not self.rounds:
+            return ""
+        latest = max(self.rounds, key=lambda review_round: as_utc(review_round.submitted_at))
+        return latest.commit_sha or ""
 
 
 def as_utc(value) -> datetime.datetime:
@@ -149,25 +153,96 @@ def _clean_markup(text: str) -> str:
     return html.unescape(text).replace("\u00a0", " ")
 
 
+def _split_fences(text: str) -> list:
+    """Split text into ("code", block) and ("prose", chunk) pieces at fenced code blocks.
+
+    A fence closes on a line of the same character, at least as long and with nothing after
+    it; an unclosed fence runs to the end, as in CommonMark. One pass over the lines.
+    """
+    pieces, prose, block, fence = [], [], [], None
+    for line in text.split("\n"):
+        match = _FENCE_LINE_RE.fullmatch(line)
+        if fence is None:
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                if prose:
+                    pieces.append(("prose", "\n".join(prose)))
+                    prose = []
+                fence, block = match.group(1), [line]
+            else:
+                prose.append(line)
+            continue
+        block.append(line)
+        closing = match.group(1) if match and not match.group(2).strip() else ""
+        if closing and closing[0] == fence[0] and len(closing) >= len(fence):
+            pieces.append(("code", "\n".join(block)))
+            fence, block = None, []
+    if fence is not None:
+        pieces.append(("code", "\n".join(block)))
+    if prose:
+        pieces.append(("prose", "\n".join(prose)))
+    return pieces
+
+
+def _clean_prose(text: str) -> str:
+    """Clean text outside fenced blocks: drop hidden HTML comments, keep inline code as written.
+
+    One left-to-right pass: whichever of a code span or an HTML comment starts first wins, as
+    in Markdown, so a hidden comment containing backticks is dropped whole and a comment shown
+    inside a code span is kept. Each search resumes past what it scanned, so it stays linear.
+    """
+    out, start, position, length = [], 0, 0, len(text)
+    comments_possible = "-->" in text
+    while position < length:
+        char = text[position]
+        if char == "`":
+            end = text.find("`", position + 1)
+            if end != -1 and "\n" not in text[position + 1:end] and end > position + 1:
+                out.append(_clean_markup(text[start:position]))
+                out.append(text[position:end + 1])
+                position = start = end + 1
+                continue
+        elif char == "<" and comments_possible and text.startswith("<!--", position):
+            end = text.find("-->", position + 4)
+            if end == -1:
+                comments_possible = False
+            else:
+                out.append(_clean_markup(text[start:position]))
+                position = start = end + 3
+                continue
+        position += 1
+    out.append(_clean_markup(text[start:]))
+    return "".join(out)
+
+
+def _collapse_blank_lines(text: str) -> str:
+    lines, blank = [], False
+    for line in text.split("\n"):
+        line = line.rstrip()
+        if not line:
+            if not blank and lines:
+                lines.append("")
+            blank = True
+            continue
+        lines.append(line)
+        blank = False
+    return "\n".join(lines).strip()
+
+
 def clean_comment_text(body: str) -> str:
     """Reduce a posted comment to the text a reader sees: no markers or layout tags.
 
     Code is left exactly as written, so an HTML comment, tag or entity the author shows inside
     inline code or a fenced block keeps its meaning; a hidden HTML comment is dropped whole,
-    whatever it contains.
+    whatever it contains. Line endings are normalised first, so CRLF text is read the same.
     """
-    text = body or ""
-    pieces, position = [], 0
-    for match in _SEGMENT_RE.finditer(text):
-        pieces.append(_clean_markup(text[position:match.start()]))
-        if match.group("comment") is None:
-            pieces.append(match.group(0))
-        position = match.end()
-    pieces.append(_clean_markup(text[position:]))
-    text = "".join(pieces)
-    text = "\n".join(line.rstrip() for line in text.splitlines())
-    text = _BLANK_LINES_RE.sub("\n\n", text)
-    return text.strip()
+    text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(block if kind == "code" else _clean_prose(block) for kind, block in _split_fences(text))
+    return _collapse_blank_lines(text)
+
+
+def single_line(value) -> str:
+    """A value fit to embed in a heading: any line break is shown escaped, never acted on."""
+    return _LINE_BREAKS_RE.sub(lambda m: repr(m.group(0))[1:-1], str(value or ""))
 
 
 def _summary_text(body: str) -> str:
@@ -175,9 +250,12 @@ def _summary_text(body: str) -> str:
 
     Only the bot's own summaries go through here: the usage guide is a block it appends.
     """
-    lines = [line for line in clean_comment_text(_USAGE_GUIDE_RE.sub("", body or "")).splitlines()
+    body = body or ""
+    if "Tool usage guide" in body:
+        body = _USAGE_GUIDE_RE.sub("", body)
+    lines = [line for line in clean_comment_text(body).split("\n")
              if not (len(line) < 100 and any(phrase in line for phrase in _SUMMARY_BOILERPLATE))]
-    return _BLANK_LINES_RE.sub("\n\n", "\n".join(lines)).strip()
+    return _collapse_blank_lines("\n".join(lines))
 
 
 def is_bare_review_request(body: str) -> bool:
@@ -202,18 +280,19 @@ def _indent(text: str, prefix: str = "  ") -> str:
 def _location(finding: PreviousFinding) -> str:
     if not finding.path:
         return "(no location)"
+    path = single_line(finding.path)
     if finding.line_start and finding.line_end and finding.line_end != finding.line_start:
-        return f"`{finding.path}` lines {finding.line_start}-{finding.line_end}"
+        return f"`{path}` lines {single_line(finding.line_start)}-{single_line(finding.line_end)}"
     if finding.line_start or finding.line_end:
-        return f"`{finding.path}` line {finding.line_start or finding.line_end}"
-    return f"`{finding.path}`"
+        return f"`{path}` line {single_line(finding.line_start or finding.line_end)}"
+    return f"`{path}`"
 
 
 def _finding_title(finding: PreviousFinding) -> str:
     text = clean_comment_text(finding.body)
     match = _TITLE_RE.search(text)
     title = match.group(1) if match else (text.splitlines() or [""])[0]
-    return _clip(title.strip(), 120)
+    return _clip(single_line(title.strip()), 120)
 
 
 def _render_round(review_round: PreviousRound, entry_limit: int) -> str:
@@ -282,11 +361,11 @@ def _render_header(history: PreviousReviewRounds, limit: int) -> str:
             prefix, shown = "\nFiles changed since that commit: ", []
             for index, path in enumerate(changed):
                 rest = len(changed) - index - 1
-                candidate = ", ".join(shown + [f"`{path}`"])
+                candidate = ", ".join(shown + [f"`{single_line(path)}`"])
                 tail = f" and {rest} more." if rest else "."
                 if len(header) + len(prefix) + len(candidate) + len(tail) > limit:
                     break
-                shown.append(f"`{path}`")
+                shown.append(f"`{single_line(path)}`")
             rest = len(changed) - len(shown)
             listed = ", ".join(shown)
             if not shown:

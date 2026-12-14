@@ -1704,7 +1704,13 @@ class GithubProvider(GitProvider):
 
         rounds_by_review_id = {}
         rounds = []
+        # A pending review is a draft only its author sees: not part of the published record.
+        pending_review_ids = set()
         for review in self._list_pr_json(f"{pr_api_url}/reviews"):
+            if review.get("state") == "PENDING" or not review.get("submitted_at"):
+                if review.get("id") is not None:
+                    pending_review_ids.add(review["id"])
+                continue
             body = review.get("body") or ""
             match = VERDICT_MARKER_RE.search(body)
             if not match or not _is_own(review):
@@ -1755,6 +1761,8 @@ class GithubProvider(GitProvider):
                                     _parse_github_time(comment.get("created_at"))))
                 continue
             if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
+                continue
+            if comment.get("pull_request_review_id") in pending_review_ids:
                 continue
             line_end = comment.get("original_line") or comment.get("line")
             line_start = comment.get("original_start_line") or comment.get("start_line") or line_end
