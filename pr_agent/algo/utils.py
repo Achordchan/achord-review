@@ -255,8 +255,9 @@ _SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 _LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 
 
-# A code span: a backtick run, then content, then the same run (CommonMark's rule, simplified).
-_CODE_SPAN_RE = re.compile(r"(`+).+?\1")
+# A code span per CommonMark: a complete backtick run, content, then a complete run of the same
+# length. The lookarounds stop a longer run (`x``) from counting as the closing one.
+_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
 
 
 def _escape_html_outside_code(text: str) -> str:

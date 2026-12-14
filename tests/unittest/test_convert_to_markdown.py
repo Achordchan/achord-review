@@ -201,6 +201,16 @@ class TestConvertToMarkdown:
                 'e.g. `<details><summary>x`.') in output
         assert 'Wrap the example in <details>' not in output
 
+    @pytest.mark.parametrize("fix,expected", [
+        ('Remove `</details>`` here', 'Remove `&lt;/details&gt;`` here'),
+        ('Remove ``</details>` here', 'Remove ``&lt;/details&gt;` here'),
+        ('Keep ``a ` <b> ``, drop <i>', 'Keep ``a ` <b> ``, drop &lt;i&gt;'),
+    ])
+    def test_only_complete_matching_code_spans_skip_escaping(self, fix, expected):
+        output = convert_to_markdown_v2(self._issue(suggested_fix=fix))
+
+        assert f'<strong>Suggested fix:</strong> {expected}' in output
+
     def test_fix_keeps_whitespace_inside_inline_code(self):
         output = convert_to_markdown_v2(
             self._issue(suggested_fix='Use `text.replace("  ", " ")`\n  before splitting.'))
