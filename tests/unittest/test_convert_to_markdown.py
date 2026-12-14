@@ -2,6 +2,9 @@
 import textwrap
 from unittest.mock import Mock
 
+import pytest
+
+from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import PRReviewHeader, _expand_minute_suffix, convert_to_markdown_v2
 from pr_agent.tools.pr_description import insert_br_after_x_chars
 
@@ -122,6 +125,114 @@ class TestConvertToMarkdown:
 
         assert convert_to_markdown_v2(input_data, git_provider=mock_git_provider).strip() == expected_output.strip()
         mock_git_provider.get_line_link.assert_called_with('src/utils.py', 30, 50)
+
+    @staticmethod
+    def _issue(**overrides):
+        issue = {
+            'relevant_file': 'src/utils.py',
+            'issue_header': 'Guard the empty list',
+            'issue_content': 'An empty list raises IndexError.',
+            'start_line': 30,
+            'end_line': 31,
+        }
+        issue.update(overrides)
+        return {'review': {'key_issues_to_review': [issue]}}
+
+    def test_suggested_fix_renders_below_the_details_summary(self):
+        git_provider = Mock()
+        git_provider.get_line_link.return_value = 'https://example/link'
+        files = [FilePatchInfo(base_file='', head_file='\n'.join(f'line{i}' for i in range(1, 40)),
+                               patch='', filename='src/utils.py')]
+
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Return early when `items` is empty.'),
+            git_provider=git_provider, files=files)
+
+        summary_end = output.index('</summary>')
+        assert output.index('<strong>Suggested fix:</strong> Return early when `items` is empty.') > summary_end
+
+    def test_suggested_fix_kept_when_lines_exist_but_link_is_empty(self):
+        git_provider = Mock()
+        git_provider.get_line_link.return_value = ''
+        files = [FilePatchInfo(base_file='', head_file='\n'.join(f'line{i}' for i in range(1, 40)),
+                               patch='', filename='src/utils.py')]
+
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Return early.'), git_provider=git_provider, files=files)
+
+        assert '<details>' not in output
+        assert '<strong>Suggested fix:</strong> Return early.' in output
+
+    def test_suggested_fix_renders_without_a_line_link(self):
+        output = convert_to_markdown_v2(self._issue(suggested_fix='Return early.'), gfm_supported=False)
+
+        assert '**Suggested fix:** Return early.' in output
+
+    def test_missing_or_blank_suggested_fix_adds_no_label(self):
+        for issue in (self._issue(), self._issue(suggested_fix='  '), self._issue(suggested_fix=None)):
+            assert 'Suggested fix' not in convert_to_markdown_v2(issue)
+
+    def test_suggested_fix_cannot_become_a_one_click_suggestion(self):
+        output = convert_to_markdown_v2(self._issue(suggested_fix='Use:\n```suggestion\nreturn []\n```'))
+
+        assert '```suggestion' not in output
+        assert '```text' in output
+
+    @pytest.mark.parametrize("fix,expected", [
+        ('```python\nreturn []\n```', '```python return [] ```'),
+        ('~~~python\nreturn []', '~~~python return []'),
+        ('- ~~~suggestion\n  return []\n  ~~~', '- ~~~suggestion return [] ~~~'),
+        ('> ```python\n> return []\n> ```', '&gt; ```python > return [] > ```'),
+        ('Use:\r```suggestion\rreturn []', 'Use: ```text return []'),
+        ('Use:\r\nthis', 'Use: this'),
+    ])
+    def test_fix_renders_as_one_line_so_no_block_can_open(self, fix, expected):
+        for gfm, label in ((True, '<strong>Suggested fix:</strong>'), (False, '**Suggested fix:**')):
+            output = convert_to_markdown_v2(self._issue(suggested_fix=fix), gfm_supported=gfm)
+
+            assert f'{label} {expected}\n' in output.replace('\r', '<CR>') + '\n'
+            assert '```suggestion' not in output
+
+    def test_fix_cannot_inject_html_structure(self):
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Wrap the example in <details>, e.g. `<details><summary>x`.'))
+
+        assert ('<strong>Suggested fix:</strong> Wrap the example in &lt;details&gt;, '
+                'e.g. `<details><summary>x`.') in output
+        assert 'Wrap the example in <details>' not in output
+
+    @pytest.mark.parametrize("fix,expected", [
+        ('Remove `</details>`` here', 'Remove `&lt;/details&gt;`` here'),
+        ('Remove ``</details>` here', 'Remove ``&lt;/details&gt;` here'),
+        ('Keep ``a ` <b> ``, drop <i>', 'Keep ``a ` <b> ``, drop &lt;i&gt;'),
+        ('Write \\`</details>\\` literally', 'Write \\`&lt;/details&gt;\\` literally'),
+        ('Write \\``</details>`', 'Write \\``&lt;/details&gt;`'),
+        ('Use \\\\`a` then </details> then `b`', 'Use \\\\`a` then &lt;/details&gt; then `b`'),
+        # odd count: the first backtick is escaped, so ` </details> ` is a real (literal) code span
+        ('Use \\\\\\`a` </details> `b`', 'Use \\\\\\`a` </details> `b`'),
+    ])
+    def test_only_complete_matching_code_spans_skip_escaping(self, fix, expected):
+        output = convert_to_markdown_v2(self._issue(suggested_fix=fix))
+
+        assert f'<strong>Suggested fix:</strong> {expected}' in output
+
+    @pytest.mark.parametrize("marker", ['```suggestions', '```Suggestion-x', '``` suggestion'])
+    def test_any_suggestion_marker_prefix_is_neutralized(self, marker):
+        output = convert_to_markdown_v2(self._issue(suggested_fix=f'Avoid {marker} here.'))
+
+        assert '```suggestion' not in output.lower()
+
+    def test_fix_cannot_carry_dedup_markers(self):
+        output = convert_to_markdown_v2(self._issue(
+            suggested_fix='Drop `<!-- pr-agent-dedup: abcdef123456 -->` and <!-- pr-agent-key-issue-anchor: x -->'))
+
+        assert '<!--' not in output.split('Suggested fix', 1)[1]
+
+    def test_fix_keeps_whitespace_inside_inline_code(self):
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Use `text.replace("  ", " ")`\n  before splitting.'))
+
+        assert '<strong>Suggested fix:</strong> Use `text.replace("  ", " ")` before splitting.' in output
 
     def test_ticket_compliance(self):
         input_data = {'review': {

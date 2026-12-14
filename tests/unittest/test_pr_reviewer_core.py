@@ -13,7 +13,7 @@ from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import PRReviewHeader, PRReviewIdentity
 from pr_agent.config_loader import get_settings
 from pr_agent.git_providers.azuredevops_provider import AzureDevopsProvider
-from pr_agent.tools.pr_reviewer import PRReviewer
+from pr_agent.tools.pr_reviewer import PRReviewer, _drop_suggested_fixes
 
 
 def _make_reviewer(git_provider=None):
@@ -235,6 +235,66 @@ def test_key_issues_are_published_on_their_lines_and_leave_the_summary():
     assert "```suggestion" not in comment["body"]
     assert "key_issues_to_review" not in result["review"]
     assert len(data["review"]["key_issues_to_review"]) == 1
+
+
+def test_inline_key_issue_carries_the_suggested_fix_on_one_line():
+    reviewer, data = _reviewer_with_findings(
+        _key_issue(suggested_fix="Release the lock in a `finally` block.\n```suggestion\nfinally:\n```"))
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    body = _published_comment(reviewer.git_provider)["body"]
+    assert "**Suggested fix:** Release the lock in a `finally` block. ```text finally: ```" in body
+    assert "```suggestion" not in body
+
+
+def test_inline_issue_content_keeps_its_existing_neutralization():
+    reviewer, data = _reviewer_with_findings(_key_issue(
+        issue_content="Lock leaks; see ```suggestion syntax.\n```suggestion\nfinally:\n```"))
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    assert "```suggestion" not in _published_comment(reviewer.git_provider)["body"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_suggested_fix_follows_the_opt_out_setting(enabled):
+    reviewer = _make_prediction_reviewer()
+    reviewer.prediction = (
+        "review:\n  key_issues_to_review:\n    - relevant_file: app.py\n      issue_header: Fix it\n"
+        "      issue_content: Broken.\n      suggested_fix: Do the thing.\n"
+        "      start_line: 1\n      end_line: 1\n  security_concerns: No\n")
+    settings = get_settings()
+    original = settings.pr_reviewer.get("require_suggested_fix", True)
+    try:
+        settings.pr_reviewer.require_suggested_fix = enabled
+        review = reviewer._prepare_pr_review()
+    finally:
+        settings.pr_reviewer.require_suggested_fix = original
+
+    assert ("Do the thing." in review) is enabled
+    issue = reviewer.review_data["review"]["key_issues_to_review"][0]
+    assert ("suggested_fix" in issue) is enabled
+
+
+@pytest.mark.parametrize("issues", [True, 3, "No", None, [{"suggested_fix": "x"}, "stray", 7]])
+def test_drop_suggested_fixes_tolerates_malformed_findings(issues):
+    review = {"key_issues_to_review": issues}
+
+    _drop_suggested_fixes(review)
+
+    if isinstance(issues, list):
+        assert review["key_issues_to_review"] == [{}, "stray", 7]
+    else:
+        assert review["key_issues_to_review"] == issues
+
+
+def test_inline_key_issue_without_suggested_fix_has_no_label():
+    reviewer, data = _reviewer_with_findings(_key_issue())
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    assert "Suggested fix" not in _published_comment(reviewer.git_provider)["body"]
 
 
 def test_prepare_pr_review_does_not_publish_key_issues_inline_by_default():

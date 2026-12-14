@@ -4,7 +4,6 @@ import datetime
 import html
 import math
 import os
-import re
 import uuid
 from functools import partial
 from typing import Callable, List, Optional, Tuple
@@ -38,8 +37,10 @@ from pr_agent.algo.utils import (
     clean_review_message,
     convert_to_markdown_v2,
     format_severity_badge,
+    format_suggested_fix,
     github_action_output,
     load_yaml,
+    neutralize_suggestion_fences,
     show_relevant_configurations,
     show_run_details,
 )
@@ -70,9 +71,18 @@ def _load_audit_start_timeout_seconds() -> float:
 
 AUDIT_START_TIMEOUT_SECONDS = _load_audit_start_timeout_seconds()
 AUDIT_TERMINAL_TIMEOUT_SECONDS = AUDIT_START_TIMEOUT_SECONDS
-_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 _AUDIT_BACKGROUND_TASKS: set[asyncio.Task] = set()
 _AUDIT_START_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _drop_suggested_fixes(review: dict) -> None:
+    """Remove ``suggested_fix`` from every finding; malformed (non-list) findings are left as-is."""
+    issues = review.get("key_issues_to_review")
+    if not isinstance(issues, list):
+        return
+    for issue in issues:
+        if isinstance(issue, dict):
+            issue.pop("suggested_fix", None)
 
 
 VERDICT_REASON_PREFIX = "**Verdict:** "
@@ -390,6 +400,7 @@ class PRReviewer:
             'require_security_review': get_settings().pr_reviewer.require_security_review,
             'require_todo_scan': get_settings().pr_reviewer.get("require_todo_scan", False),
             'require_severity': get_settings().pr_reviewer.get("enable_review_verdict", False),
+            'require_suggested_fix': get_settings().pr_reviewer.get("require_suggested_fix", False),
             'question_str': question_str,
             'answer_str': answer_str,
             "extra_instructions": get_settings().pr_reviewer.extra_instructions,
@@ -894,7 +905,7 @@ class PRReviewer:
         last_key = 'security_concerns'
         data = load_yaml(self.prediction.strip(),
                          keys_fix_yaml=["ticket_compliance_check", "estimated_effort_to_review_[1-5]:", "security_concerns:", "key_issues_to_review:",
-                                        "relevant_file:", "relevant_line:", "suggestion:"],
+                                        "relevant_file:", "relevant_line:", "suggestion:", "suggested_fix:"],
                          first_key=first_key, last_key=last_key)
         data, recovered_wrapper = recover_missing_review_wrapper(
             data, require_severity=get_settings().pr_reviewer.get("enable_review_verdict", False))
@@ -904,6 +915,11 @@ class PRReviewer:
         if not isinstance(data, dict) or not isinstance(data.get("review"), dict):
             get_logger().error("Failed to parse review data", artifact={"data": data})
             return ""
+
+        if not get_settings().pr_reviewer.get("require_suggested_fix", False):
+            # The setting is an opt-out for the output too, not only for the prompt: a custom
+            # prompt or a model that volunteers the field must not bring it back.
+            _drop_suggested_fixes(data["review"])
 
         github_action_output(data, 'review')
         self.review_data = data
@@ -984,7 +1000,7 @@ class PRReviewer:
         if not isinstance(issue, dict):
             return None
         relevant_file = (issue.get("relevant_file") or "").strip()
-        issue_content = _SUGGESTION_FENCE_RE.sub("```text", (issue.get("issue_content") or "").strip())
+        issue_content = neutralize_suggestion_fences((issue.get("issue_content") or "").strip())
         issue_header = (issue.get("issue_header") or "").strip()
         if issue_header.lower() == "possible bug":
             issue_header = "Possible Issue"
@@ -1014,6 +1030,9 @@ class PRReviewer:
         relevant_file = file.filename.strip()
         badge = format_severity_badge(issue.get("severity"), self.git_provider.is_supported("gfm_markdown"))
         body = f"{badge}**{issue_header}**\n\n{issue_content}" if issue_header else f"{badge}{issue_content}"
+        suggested_fix = format_suggested_fix(issue.get("suggested_fix"))
+        if suggested_fix:
+            body += f"\n\n{suggested_fix}"
         return {"body": body,
                 "relevant_file": relevant_file,
                 "relevant_lines_start": start_line,

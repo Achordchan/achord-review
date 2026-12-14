@@ -245,6 +245,62 @@ def _expand_minute_suffix(text: str) -> str:
     return re.sub(r'(\d+)m\b', r'\1 minutes', text)
 
 
+# GitHub turns a ```suggestion block into a one-click commit, and Azure DevOps treats any body
+# containing the marker as a code suggestion; review text only ever describes a change, so the
+# marker is downgraded to a plain ```text fence wherever it appears.
+_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion", re.IGNORECASE)
+
+
+# Every line ending Markdown recognises, so a fix rendered on one line truly stays on one line.
+_LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
+
+
+# A code span: a complete backtick run, content, then a complete run of the same length. This
+# only has to be conservative, not a full CommonMark parser: text wrongly taken for plain text
+# just shows `&lt;` inside code, while text wrongly taken for code would let raw HTML through.
+# So an opening run must follow an even number of backslashes (an odd count escapes it) and no
+# backtick, and a longer run (`x``) never counts as the closing one.
+_CODE_SPAN_RE = re.compile(r"(?<![`\\])(?:\\\\)*(`+)(?!`).+?(?<!`)\1(?!`)")
+# Inline comments carry `<!-- pr-agent-... -->` metadata that later reviews read back from the
+# raw body, code spans included, so a fix may never contain an HTML comment opener.
+_HTML_COMMENT_OPEN = "<!--"
+
+
+def _escape_html_outside_code(text: str) -> str:
+    """Escape ``<``, ``>`` and ``&`` except inside code spans, which already render literally."""
+    parts, pos = [], 0
+    for span in _CODE_SPAN_RE.finditer(text):
+        parts.append(html.escape(text[pos:span.start()], quote=False))
+        parts.append(span.group(0))
+        pos = span.end()
+    parts.append(html.escape(text[pos:], quote=False))
+    return "".join(parts)
+
+
+def neutralize_suggestion_fences(text: str) -> str:
+    return _SUGGESTION_FENCE_RE.sub("```text", text)
+
+
+def format_suggested_fix(value, html: bool = False) -> str:
+    """Return a finding's labelled suggested fix ready to append, or "" when the model gave none.
+
+    The prompt asks for at most three sentences with no code blocks, and the fix is rendered as
+    exactly that: one line. On a single line after the label no fence, list or quote can open,
+    so a malformed fix can never swallow the rest of the review. Only line breaks become spaces;
+    other whitespace is kept, since inline code such as `replace("  ", " ")` depends on it. Raw
+    HTML outside code spans is escaped, so a fix mentioning `<details>` cannot restructure the
+    review it sits in.
+    """
+    if not isinstance(value, str):
+        return ""
+    fix = neutralize_suggestion_fences(_LINE_BREAK_RE.sub(" ", value.strip()))
+    fix = _escape_html_outside_code(fix).replace(_HTML_COMMENT_OPEN, "&lt;!--")
+    if not fix:
+        return ""
+    label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"
+    return f"{label} {fix}"
+
+
 SEVERITY_COLORS = {"P0": "red", "P1": "orange", "P2": "yellow", "P3": "blue"}
 SEVERITY_ICONS = {"P0": "\U0001F534", "P1": "\U0001F7E0", "P2": "\U0001F7E1", "P3": "\U0001F535"}
 
@@ -465,6 +521,7 @@ def convert_to_markdown_v2(output_data: dict,
                             issue_header = 'Possible Issue'  # Make the header less frightening
                         severity_badge = format_severity_badge(issue.get('severity'), gfm_supported)
                         issue_content = issue.get('issue_content', '').strip()
+                        suggested_fix = format_suggested_fix(issue.get('suggested_fix'), html=gfm_supported)
                         try:
                             start_line = int(str(issue.get('start_line', 0)).strip())
                             end_line = int(str(issue.get('end_line', 0)).strip())
@@ -481,19 +538,28 @@ def convert_to_markdown_v2(output_data: dict,
                         else:
                             reference_link = None
 
+                        fix_in_details = False
                         if gfm_supported:
                             if reference_link is not None and len(reference_link) > 0:
                                 if relevant_lines_str:
-                                    issue_str = f"<details><summary>{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a>\n\n{issue_content}\n</summary>\n\n{relevant_lines_str}\n\n</details>"
+                                    fix_in_details = True
+                                    # The fix goes below </summary>, never inside it: markdown in a
+                                    # <summary> does not render.
+                                    fix_str = f"{suggested_fix}\n\n" if suggested_fix else ""
+                                    issue_str = f"<details><summary>{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a>\n\n{issue_content}\n</summary>\n\n{fix_str}{relevant_lines_str}\n\n</details>"
                                 else:
                                     issue_str = f"{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a><br>{issue_content}"
                             else:
                                 issue_str = f"{severity_badge}<strong>{issue_header}</strong><br>{issue_content}"
+                            if suggested_fix and not fix_in_details:
+                                issue_str += f"\n\n{suggested_fix}"
                         else:
                             if reference_link is not None and len(reference_link) > 0:
                                 issue_str = f"{severity_badge}[**{issue_header}**]({reference_link})\n\n{issue_content}\n\n"
                             else:
                                 issue_str = f"{severity_badge}**{issue_header}**\n\n{issue_content}\n\n"
+                            if suggested_fix:
+                                issue_str += f"{suggested_fix}\n\n"
                         markdown_text += f"{issue_str}\n\n"
                     except Exception as e:
                         get_logger().exception(f"Failed to process 'Recommended focus areas for review': {e}")
