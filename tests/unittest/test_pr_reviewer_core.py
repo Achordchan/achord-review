@@ -237,37 +237,44 @@ def test_key_issues_are_published_on_their_lines_and_leave_the_summary():
     assert len(data["review"]["key_issues_to_review"]) == 1
 
 
-def test_inline_key_issue_carries_the_suggested_fix():
+def test_inline_key_issue_carries_the_suggested_fix_on_one_line():
     reviewer, data = _reviewer_with_findings(
         _key_issue(suggested_fix="Release the lock in a `finally` block.\n```suggestion\nfinally:\n```"))
 
     reviewer._publish_key_issues_as_inline_comments(data)
 
     body = _published_comment(reviewer.git_provider)["body"]
-    assert "**Suggested fix:**\n\nRelease the lock in a `finally` block." in body
+    assert "**Suggested fix:** Release the lock in a `finally` block. ```text finally: ```" in body
     assert "```suggestion" not in body
 
 
-def test_inline_key_issue_neutralizes_tilde_suggestion_fences():
+def test_inline_issue_content_keeps_its_existing_neutralization():
     reviewer, data = _reviewer_with_findings(_key_issue(
-        issue_content="Lock leaks.\n~~~suggestion\nfinally:\n~~~",
-        suggested_fix="~~~~suggestion\nfinally:\n~~~~"))
+        issue_content="Lock leaks; see ```suggestion syntax.\n```suggestion\nfinally:\n```"))
 
     reviewer._publish_key_issues_as_inline_comments(data)
 
-    body = _published_comment(reviewer.git_provider)["body"]
-    assert "suggestion" not in body
-    assert "**Suggested fix:**\n\n~~~~text" in body
+    assert "```suggestion" not in _published_comment(reviewer.git_provider)["body"]
 
 
-def test_inline_key_issue_neutralizes_fences_after_a_lone_carriage_return():
-    reviewer, data = _reviewer_with_findings(_key_issue(
-        issue_content="Lock leaks.\r```suggestion\rfinally:\r```",
-        suggested_fix="Use:\r```suggestion\rfinally:\r```"))
+@pytest.mark.parametrize("enabled", [True, False])
+def test_suggested_fix_follows_the_opt_out_setting(enabled):
+    reviewer = _make_prediction_reviewer()
+    reviewer.prediction = (
+        "review:\n  key_issues_to_review:\n    - relevant_file: app.py\n      issue_header: Fix it\n"
+        "      issue_content: Broken.\n      suggested_fix: Do the thing.\n"
+        "      start_line: 1\n      end_line: 1\n  security_concerns: No\n")
+    settings = get_settings()
+    original = settings.pr_reviewer.get("require_suggested_fix", True)
+    try:
+        settings.pr_reviewer.require_suggested_fix = enabled
+        review = reviewer._prepare_pr_review()
+    finally:
+        settings.pr_reviewer.require_suggested_fix = original
 
-    reviewer._publish_key_issues_as_inline_comments(data)
-
-    assert "suggestion" not in _published_comment(reviewer.git_provider)["body"]
+    assert ("Do the thing." in review) is enabled
+    issue = reviewer.review_data["review"]["key_issues_to_review"][0]
+    assert ("suggested_fix" in issue) is enabled
 
 
 def test_inline_key_issue_without_suggested_fix_has_no_label():

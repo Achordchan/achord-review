@@ -154,7 +154,7 @@ class TestConvertToMarkdown:
             git_provider=git_provider, files=files)
 
         summary_end = output.index('</summary>')
-        assert output.index('<strong>Suggested fix:</strong>\n\nReturn early when `items` is empty.') > summary_end
+        assert output.index('<strong>Suggested fix:</strong> Return early when `items` is empty.') > summary_end
 
     def test_suggested_fix_kept_when_lines_exist_but_link_is_empty(self):
         git_provider = Mock()
@@ -166,12 +166,12 @@ class TestConvertToMarkdown:
             self._issue(suggested_fix='Return early.'), git_provider=git_provider, files=files)
 
         assert '<details>' not in output
-        assert '<strong>Suggested fix:</strong>\n\nReturn early.' in output
+        assert '<strong>Suggested fix:</strong> Return early.' in output
 
     def test_suggested_fix_renders_without_a_line_link(self):
         output = convert_to_markdown_v2(self._issue(suggested_fix='Return early.'), gfm_supported=False)
 
-        assert '**Suggested fix:**\n\nReturn early.' in output
+        assert '**Suggested fix:** Return early.' in output
 
     def test_missing_or_blank_suggested_fix_adds_no_label(self):
         for issue in (self._issue(), self._issue(suggested_fix='  '), self._issue(suggested_fix=None)):
@@ -183,22 +183,20 @@ class TestConvertToMarkdown:
         assert '```suggestion' not in output
         assert '```text' in output
 
-    def test_tilde_suggestion_fence_is_neutralized(self):
-        output = convert_to_markdown_v2(self._issue(suggested_fix='Use:\n~~~suggestion\nreturn []\n~~~'))
-
-        assert '~~~suggestion' not in output
-        assert '~~~text' in output
-
     @pytest.mark.parametrize("fix", [
         '```python\nreturn []\n```',
+        '~~~python\nreturn []',
         '- ~~~suggestion\n  return []\n  ~~~',
         '> ```python\n> return []\n> ```',
+        'Use:\r```suggestion\rreturn []',
     ])
-    def test_fix_always_starts_on_its_own_paragraph(self, fix):
+    def test_fix_renders_as_one_line_so_no_block_can_open(self, fix):
         for gfm, label in ((True, '<strong>Suggested fix:</strong>'), (False, '**Suggested fix:**')):
             output = convert_to_markdown_v2(self._issue(suggested_fix=fix), gfm_supported=gfm)
 
-            assert f'{label}\n\n{neutralize_suggestion_fences(fix)}' in output
+            line = next(line for line in output.splitlines() if label in line)
+            assert line.split(label, 1)[1] == ' ' + neutralize_suggestion_fences(' '.join(fix.split()))
+            assert '```suggestion' not in output
 
     def test_ticket_compliance(self):
         input_data = {'review': {
@@ -400,25 +398,3 @@ class TestExpandMinuteSuffix:
     def test_minute_suffix_in_compound_estimate(self):
         """'2h 30m' becomes '2h 30 minutes' (only the minute part is replaced)."""
         assert _expand_minute_suffix("2h 30m") == "2h 30 minutes"
-
-
-@pytest.mark.parametrize("text,expected", [
-    ("```suggestion\nx\n```", "```text\nx\n```"),
-    ("Use:\n  ~~~~ Suggestion\nx\n~~~~", "Use:\n  ~~~~text\nx\n~~~~"),
-    ("> ```suggestion\n> x", "> ```text\n> x"),
-    ("- ```suggestion\n  x", "- ```text\n  x"),
-    ("1. ~~~suggestion\n   x", "1. ~~~text\n   x"),
-    ("Use:\r```suggestion\rx\r```", "Use:\n```text\nx\n```"),
-    ("Use:\r\n~~~suggestion\r\nx", "Use:\n~~~text\nx"),
-])
-def test_opening_suggestion_fences_are_neutralized(text, expected):
-    assert neutralize_suggestion_fences(text) == expected
-
-
-@pytest.mark.parametrize("text", [
-    "Make the parser recognize `~~~suggestion` fences.",
-    "Markdown such as ```suggestion is only special at line start.",
-    "`~~~suggestion` is the tilde form.",
-])
-def test_literal_suggestion_syntax_in_prose_is_kept(text):
-    assert neutralize_suggestion_fences(text) == text

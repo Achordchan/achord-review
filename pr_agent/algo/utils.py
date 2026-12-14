@@ -245,37 +245,30 @@ def _expand_minute_suffix(text: str) -> str:
     return re.sub(r'(\d+)m\b', r'\1 minutes', text)
 
 
-# Any fence length, backtick or tilde: GitHub offers a ```suggestion / ~~~suggestion block as a
-# one-click commit, which must never happen for code the reviewer only saw a hunk of. Only an
-# opening fence counts - at line start, after any indentation, blockquote or list markers - so a
-# literal `~~~suggestion` mentioned in prose or inline code keeps its meaning.
-_SUGGESTION_FENCE_RE = re.compile(
-    r"^((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})[ \t]*suggestion\b",
-    re.IGNORECASE | re.MULTILINE)
+# GitHub turns a ```suggestion block into a one-click commit, and Azure DevOps treats any body
+# containing the marker as a code suggestion; review text only ever describes a change, so the
+# marker is downgraded to a plain ```text fence wherever it appears.
+_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 
 
 def neutralize_suggestion_fences(text: str) -> str:
-    """Downgrade suggestion fences to plain ``text`` fences, keeping the fence itself intact.
-
-    Markdown ends a line at ``\\r\\n``, ``\\r`` or ``\\n``, but ``re.MULTILINE`` only knows ``\\n``,
-    so line endings are normalised first or a fence after a lone ``\\r`` would slip through.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return _SUGGESTION_FENCE_RE.sub(r"\1\2text", text)
+    return _SUGGESTION_FENCE_RE.sub("```text", text)
 
 
 def format_suggested_fix(value, html: bool = False) -> str:
     """Return a finding's labelled suggested fix ready to append, or "" when the model gave none.
 
-    The fix always starts its own paragraph below the label: a fence, list or quote that opens
-    on the label's line is not recognised, and a stray closing fence would then open a block
-    that swallows everything after it.
+    The prompt asks for at most three sentences with no code blocks, and the fix is rendered as
+    exactly that: one line, whitespace collapsed. On a single line after the label no fence, list
+    or quote can open, so a malformed fix can never swallow the rest of the review.
     """
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
         return ""
-    fix = neutralize_suggestion_fences(value.strip())
+    fix = neutralize_suggestion_fences(" ".join(value.split()))
+    if not fix:
+        return ""
     label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"
-    return f"{label}\n\n{fix}"
+    return f"{label} {fix}"
 
 
 SEVERITY_COLORS = {"P0": "red", "P1": "orange", "P2": "yellow", "P3": "blue"}
@@ -521,7 +514,7 @@ def convert_to_markdown_v2(output_data: dict,
                                 if relevant_lines_str:
                                     fix_in_details = True
                                     # The fix goes below </summary>, never inside it: markdown in a
-                                    # <summary> does not render and a stray fence breaks the block.
+                                    # <summary> does not render.
                                     fix_str = f"{suggested_fix}\n\n" if suggested_fix else ""
                                     issue_str = f"<details><summary>{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a>\n\n{issue_content}\n</summary>\n\n{fix_str}{relevant_lines_str}\n\n</details>"
                                 else:

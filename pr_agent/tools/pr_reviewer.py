@@ -906,6 +906,13 @@ class PRReviewer:
             get_logger().error("Failed to parse review data", artifact={"data": data})
             return ""
 
+        if not get_settings().pr_reviewer.get("require_suggested_fix", False):
+            # The setting is an opt-out for the output too, not only for the prompt: a custom
+            # prompt or a model that volunteers the field must not bring it back.
+            for issue in data["review"].get("key_issues_to_review") or []:
+                if isinstance(issue, dict):
+                    issue.pop("suggested_fix", None)
+
         github_action_output(data, 'review')
         self.review_data = data
 
