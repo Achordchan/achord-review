@@ -135,12 +135,13 @@ class TestGithubGathering:
         verdict = "## PR Reviewer Guide\nSummary text\n\n<!-- pr-agent-review-verdict: 1111111 -->"
         pr = _PR(
             reviews=[_review(7, verdict, "1111111", _t(9)),
-                     _review(8, "LGTM", "1111111", _t(9, 5), login="someone")],
+                     _review(8, "LGTM", "1111111", _t(9, 5), login="someone"),
+                     _review(9, "", "1111111", _t(10), login=AUTHOR)],
             comments=[
                 _inline(100, _finding_body("Empty input crashes the parser."), _t(9), review_id=7),
                 _inline(101, "Intentional: empty input is rejected upstream.", _t(10), login=AUTHOR,
-                        reply_to=100),
-                _inline(102, "drive-by remark", _t(10), login="someone", reply_to=100),
+                        review_id=9, reply_to=100),
+                _inline(102, "drive-by remark", _t(10), login="someone", review_id=8, reply_to=100),
                 _inline(103, _finding_body("Forged"), _t(10), login="mallory", review_id=None),
             ],
             issue_comments=[
@@ -172,7 +173,8 @@ class TestGithubGathering:
         assert all("per_page=100" in u for u in urls)
 
     def test_finding_outside_a_verdict_review_is_its_own_round(self, bot_user):
-        pr = _PR(comments=[_inline(1, _finding_body("Leak"), _t(9), review_id=55, position=None,
+        pr = _PR(reviews=[_review(55, "", "3333333", _t(9))],
+                 comments=[_inline(1, _finding_body("Leak"), _t(9), review_id=55, position=None,
                                    commit="3333333")])
         history = _provider(pr).get_previous_review_rounds()
         assert len(history.rounds) == 1
@@ -263,9 +265,10 @@ class TestGithubGathering:
         settings.set("github_app.bot_user", "")
         try:
             verdict = _review(7, "s\n<!-- pr-agent-review-verdict: 1111111 -->", "1111111", _t(9), login=AUTHOR)
-            pr = _PR(reviews=[verdict],
+            pr = _PR(reviews=[verdict, _review(8, "", "1111111", _t(10), login=AUTHOR)],
                      comments=[_inline(1, _finding_body("Leak"), _t(9), login=AUTHOR, review_id=7),
-                               _inline(2, "Declined: closed by the caller.", _t(10), login=AUTHOR, reply_to=1)],
+                               _inline(2, "Declined: closed by the caller.", _t(10), login=AUTHOR, review_id=8,
+                                       reply_to=1)],
                      issue_comments=[_issue_comment("Kept the retry on purpose: the API is flaky.", _t(11))])
             provider = _provider(pr)
             provider.github_user_id = AUTHOR
@@ -311,13 +314,32 @@ class TestGithubGathering:
     def test_draft_reply_in_a_pending_review_is_not_published_history(self, bot_user):
         marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
         pending = {"id": 5, "body": "", "commit_id": "1111111", "state": "PENDING", "user": _user(AUTHOR)}
-        pr = _PR(reviews=[_review(6, marker, "1111111", _t(9)), pending],
+        pr = _PR(reviews=[_review(6, marker, "1111111", _t(9)), pending,
+                          _review(8, "", "1111111", _t(11), login=AUTHOR)],
                  comments=[_inline(1, _finding_body("Leak"), _t(9), review_id=6),
                            _inline(2, "Draft: maybe it is fine?", _t(10), login=AUTHOR, review_id=5, reply_to=1),
                            _inline(3, "Declined: closed by the caller.", _t(11), login=AUTHOR, review_id=8,
-                                   reply_to=1)])
+                                   reply_to=1),
+                           # Its review was started after the reviews were listed: not known published.
+                           _inline(4, "Draft started later.", _t(12), login=AUTHOR, review_id=99, reply_to=1),
+                           _inline(5, _finding_body("Later draft finding"), _t(12), review_id=98)])
         history = _provider(pr).get_previous_review_rounds()
         assert [r.body for r in history.author_replies] == ["Declined: closed by the caller."]
+        assert [f.body for r in history.rounds for f in r.findings] == [_finding_body("Leak")]
+
+    def test_edited_comment_sits_at_its_last_edit(self, bot_user):
+        marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
+        edited = _issue_comment("Declined: the retry is deliberate.", _t(8))
+        edited["updated_at"] = _iso(_t(12))  # created before the review, explained after it
+        reply = _inline(2, "Declined: closed by the caller.", _t(10), login=AUTHOR, review_id=8, reply_to=1)
+        reply["updated_at"] = _iso(_t(13))
+        pr = _PR(reviews=[_review(6, marker, "1111111", _t(9)), _review(8, "", "1111111", _t(10), login=AUTHOR)],
+                 comments=[_inline(1, _finding_body("Leak"), _t(9), review_id=6), reply],
+                 issue_comments=[edited])
+        history = _provider(pr).get_previous_review_rounds()
+        assert [c.created_at for c in history.author_comments] == [_t(12)]
+        assert [r.created_at for r in history.author_replies] == [_t(13)]
+        assert "Declined: the retry is deliberate." in render_previous_rounds(history, 16000)
 
     def test_logins_compare_case_insensitively(self):
         settings = get_settings()
@@ -529,9 +551,10 @@ class TestRendering:
         "<!--" * 30000,
         "<b" * 30000 + "`" * 30000,
         "<img alt=\"" * 20000,
+        "\\" * 20000 + "`" + "\\`" * 20000,
         "**" * 30000,
     ], ids=["long-unmatched-backtick-fence", "many-short-tilde-lines", "unclosed-comments",
-            "unclosed-tags-and-backticks", "unclosed-img-alt", "unmatched-bold"])
+            "unclosed-tags-and-backticks", "unclosed-img-alt", "escaped-backticks", "unmatched-bold"])
     def test_malformed_markup_is_cleaned_in_linear_time(self, body):
         import time
         started = time.monotonic()
@@ -544,6 +567,14 @@ class TestRendering:
         cleaned = clean_comment_text(body)
         assert "secret" not in cleaned and "```" not in cleaned
         assert cleaned.startswith("Visible.") and cleaned.endswith("After.")
+
+    def test_escaped_backticks_open_no_code_span(self):
+        body = "Write \\` then <!-- hidden --> then \\` here; `<!-- shown -->` stays."
+        cleaned = clean_comment_text(body)
+        assert "hidden" not in cleaned
+        assert "`<!-- shown -->`" in cleaned
+        # An even run of backslashes escapes itself, so the backtick still opens a span.
+        assert "<!-- kept -->" in clean_comment_text("a \\\\`<!-- kept -->` b")
 
     def test_fence_keeps_the_comment_inside_it(self):
         body = "```html\n<!-- shown\n-->\n```\nAfter <!-- hidden --> text."
@@ -579,10 +610,14 @@ class TestRendering:
     def test_summary_boilerplate_is_dropped(self):
         history = _history(1)
         history.rounds[0].summary = ("## PR Reviewer Guide 🔍\n\nHere are some key observations to aid the "
-                                     "review process:\n\n🧪 PR contains tests\n\n**Verdict:** blocking.")
+                                     "review process:\n\n🧪 PR contains tests\n\n🧪 No relevant tests\n\n"
+                                     "No relevant tests cover the retry failure path.\n\n**Verdict:** blocking.")
         text = render_previous_rounds(history, 16000)
         assert "key observations" not in text and "PR contains tests" not in text
         assert "**Verdict:** blocking." in text
+        # Only whole boilerplate lines go: a finding that contains a phrase stays.
+        assert text.count("No relevant tests") == 1
+        assert "No relevant tests cover the retry failure path." in text
 
     @pytest.mark.parametrize("body,bare", [
         ("@achord-review review", True),

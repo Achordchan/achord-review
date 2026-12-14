@@ -39,6 +39,11 @@ from .git_provider import (MAX_FILES_ALLOWED_FULL, FilePatchInfo, GitProvider,
                            IncrementalPR, OwnVerdict, get_cached_global_settings)
 
 
+def _last_written(comment: dict):
+    """When a comment's current text was written: GitHub returns the latest edit's body."""
+    return _parse_github_time(comment.get("updated_at")) or _parse_github_time(comment.get("created_at"))
+
+
 def _next_page_url(headers: dict) -> str:
     # PyGithub's requester lower-cases response header names; a raw response keeps "Link".
     link = next((value for name, value in (headers or {}).items() if str(name).lower() == "link"), "")
@@ -1712,13 +1717,15 @@ class GithubProvider(GitProvider):
 
         rounds_by_review_id = {}
         rounds = []
-        # A pending review is a draft only its author sees: not part of the published record.
-        pending_review_ids = set()
+        # Every inline comment belongs to a review. Only reviews listed here as submitted are
+        # part of the published record: a pending one is a draft only its author sees, and one
+        # started after this listing is unknown, so both are left out.
+        submitted_review_ids = set()
         for review in self._list_pr_json(f"{pr_api_url}/reviews"):
             if review.get("state") == "PENDING" or not review.get("submitted_at"):
-                if review.get("id") is not None:
-                    pending_review_ids.add(review["id"])
                 continue
+            if review.get("id") is not None:
+                submitted_review_ids.add(review["id"])
             body = review.get("body") or ""
             match = VERDICT_MARKER_RE.search(body)
             if not match or not _is_own(review):
@@ -1755,20 +1762,17 @@ class GithubProvider(GitProvider):
                 continue
             # An author comment quoting an earlier review is still the author's own words.
             if _is_author(comment) and not is_bare_review_request(body):
-                author_comments.append(AuthorComment(
-                    body=body, created_at=_parse_github_time(comment.get("created_at"))))
+                author_comments.append(AuthorComment(body=body, created_at=_last_written(comment)))
 
         findings_by_comment_id = {}
         replies = []
         for comment in self._list_pr_json(f"{pr_api_url}/comments"):
             body = comment.get("body") or ""
-            # A pending review's comments, findings and replies alike, are unpublished drafts.
-            if comment.get("pull_request_review_id") in pending_review_ids:
+            if comment.get("pull_request_review_id") not in submitted_review_ids:
                 continue
             if comment.get("in_reply_to_id"):
                 if _is_author(comment):
-                    replies.append((comment["in_reply_to_id"], body,
-                                    _parse_github_time(comment.get("created_at"))))
+                    replies.append((comment["in_reply_to_id"], body, _last_written(comment)))
                 continue
             if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
                 continue

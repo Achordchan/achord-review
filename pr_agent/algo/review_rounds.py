@@ -47,6 +47,8 @@ _FENCE_LINE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
 # or it could start a line of its own.
 _LINE_BREAKS_RE = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 # Lines every review summary carries; they say nothing about this PR.
+# Lines every summary carries, compared whole once emoji, markup and punctuation are gone, so
+# a finding that merely contains one of these phrases is kept.
 _SUMMARY_BOILERPLATE = ("PR Reviewer Guide", "Here are some key observations to aid the review process",
                         "PR contains tests", "No relevant tests", "No security concerns identified")
 _TITLE_RE = re.compile(r"\*\*([^*\n]{1,300})\*\*")
@@ -214,6 +216,10 @@ def _visible_pieces(text: str) -> list:
                 position = start = close + 3
                 continue
             char = line[position]
+            if char == "`" and _escaped(line, position, start):
+                # A backslash-escaped backtick is a literal one and opens no code span.
+                position += 1
+                continue
             if char == "`":
                 if runs is None:
                     runs = _backtick_runs(line)
@@ -244,6 +250,14 @@ def _visible_pieces(text: str) -> list:
         if not in_comment:
             pieces.append(("prose", line[start:] + "\n"))
     return pieces
+
+
+def _escaped(line: str, position: int, start: int) -> bool:
+    """True when the character at `position` follows an odd run of backslashes after `start`."""
+    count = 0
+    while position - count - 1 >= start and line[position - count - 1] == "\\":
+        count += 1
+    return count % 2 == 1
 
 
 def _collapse_blank_lines(text: str) -> str:
@@ -285,9 +299,14 @@ def _summary_text(body: str) -> str:
     body = body or ""
     if "Tool usage guide" in body:
         body = _USAGE_GUIDE_RE.sub("", body)
+    boilerplate = {_normalized_words(phrase) for phrase in _SUMMARY_BOILERPLATE}
     lines = [line for line in clean_comment_text(body).split("\n")
-             if not (len(line) < 100 and any(phrase in line for phrase in _SUMMARY_BOILERPLATE))]
+             if _normalized_words(line) not in boilerplate]
     return _collapse_blank_lines("\n".join(lines))
+
+
+def _normalized_words(text: str) -> str:
+    return re.sub(r"[\W_]+", " ", text).strip().lower()
 
 
 def is_bare_review_request(body: str) -> bool:
