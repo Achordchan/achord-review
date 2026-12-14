@@ -252,7 +252,6 @@ def _expand_minute_suffix(text: str) -> str:
 _SUGGESTION_FENCE_RE = re.compile(
     r"^((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})[ \t]*suggestion\b",
     re.IGNORECASE | re.MULTILINE)
-_LEADING_FENCE_RE = re.compile(r"`{3,}|~{3,}")
 
 
 def neutralize_suggestion_fences(text: str) -> str:
@@ -263,15 +262,15 @@ def neutralize_suggestion_fences(text: str) -> str:
 def format_suggested_fix(value, html: bool = False) -> str:
     """Return a finding's labelled suggested fix ready to append, or "" when the model gave none.
 
-    A fix that opens with a code fence goes on its own paragraph: a fence on the label's line
-    is not a fence, and its closing marker would then open a block that swallows what follows.
+    The fix always starts its own paragraph below the label: a fence, list or quote that opens
+    on the label's line is not recognised, and a stray closing fence would then open a block
+    that swallows everything after it.
     """
     if not isinstance(value, str) or not value.strip():
         return ""
     fix = neutralize_suggestion_fences(value.strip())
     label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"
-    separator = "\n\n" if _LEADING_FENCE_RE.match(fix) else " "
-    return f"{label}{separator}{fix}"
+    return f"{label}\n\n{fix}"
 
 
 SEVERITY_COLORS = {"P0": "red", "P1": "orange", "P2": "yellow", "P3": "blue"}

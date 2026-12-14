@@ -244,7 +244,7 @@ def test_inline_key_issue_carries_the_suggested_fix():
     reviewer._publish_key_issues_as_inline_comments(data)
 
     body = _published_comment(reviewer.git_provider)["body"]
-    assert "**Suggested fix:** Release the lock in a `finally` block." in body
+    assert "**Suggested fix:**\n\nRelease the lock in a `finally` block." in body
     assert "```suggestion" not in body
 
 
