@@ -248,16 +248,19 @@ def _expand_minute_suffix(text: str) -> str:
 # GitHub turns a ```suggestion block into a one-click commit, and Azure DevOps treats any body
 # containing the marker as a code suggestion; review text only ever describes a change, so the
 # marker is downgraded to a plain ```text fence wherever it appears.
-_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
+_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion", re.IGNORECASE)
 
 
 # Every line ending Markdown recognises, so a fix rendered on one line truly stays on one line.
 _LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 
 
-# A code span per CommonMark: a complete backtick run, content, then a complete run of the same
-# length. The lookarounds stop a longer run (`x``) from counting as the closing one.
-_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
+# A code span: a complete backtick run, content, then a complete run of the same length. This
+# only has to be conservative, not a full CommonMark parser: text wrongly taken for plain text
+# just shows `&lt;` inside code, while text wrongly taken for code would let raw HTML through.
+# So an opening run must not follow a backslash (an escaped backtick is literal) or a backtick,
+# and a longer run (`x``) never counts as the closing one.
+_CODE_SPAN_RE = re.compile(r"(?<![`\\])(`+)(?!`).+?(?<!`)\1(?!`)")
 
 
 def _escape_html_outside_code(text: str) -> str:

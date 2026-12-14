@@ -205,11 +205,19 @@ class TestConvertToMarkdown:
         ('Remove `</details>`` here', 'Remove `&lt;/details&gt;`` here'),
         ('Remove ``</details>` here', 'Remove ``&lt;/details&gt;` here'),
         ('Keep ``a ` <b> ``, drop <i>', 'Keep ``a ` <b> ``, drop &lt;i&gt;'),
+        ('Write \\`</details>\\` literally', 'Write \\`&lt;/details&gt;\\` literally'),
+        ('Write \\``</details>`', 'Write \\``&lt;/details&gt;`'),
     ])
     def test_only_complete_matching_code_spans_skip_escaping(self, fix, expected):
         output = convert_to_markdown_v2(self._issue(suggested_fix=fix))
 
         assert f'<strong>Suggested fix:</strong> {expected}' in output
+
+    @pytest.mark.parametrize("marker", ['```suggestions', '```Suggestion-x', '``` suggestion'])
+    def test_any_suggestion_marker_prefix_is_neutralized(self, marker):
+        output = convert_to_markdown_v2(self._issue(suggested_fix=f'Avoid {marker} here.'))
+
+        assert '```suggestion' not in output.lower()
 
     def test_fix_keeps_whitespace_inside_inline_code(self):
         output = convert_to_markdown_v2(
