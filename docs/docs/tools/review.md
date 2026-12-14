@@ -91,6 +91,10 @@ extra_instructions = "..."
         <td>Number of maximum returned findings. Default is 3.</td>
       </tr>
       <tr>
+        <td><b>require_suggested_fix</b></td>
+        <td>If set to true, the review prompt asks the model for a short suggested fix on each finding: the smallest change that resolves it and what counts as resolved. The fix is shown under the finding, in the review summary and in inline comments. Set to false to remove the field from the prompt and the output. Default is true.</td>
+      </tr>
+      <tr>
         <td><b>inline_key_issues</b></td>
         <td>Azure DevOps only. If set to true, each key issue is published as an inline thread. A finding leaves the review summary when a matching thread exists or Azure accepts the new thread. Findings that cannot be anchored or published stay in the summary. Default is false.</td>
       </tr>

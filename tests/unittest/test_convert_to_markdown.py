@@ -408,6 +408,8 @@ class TestExpandMinuteSuffix:
     ("> ```suggestion\n> x", "> ```text\n> x"),
     ("- ```suggestion\n  x", "- ```text\n  x"),
     ("1. ~~~suggestion\n   x", "1. ~~~text\n   x"),
+    ("Use:\r```suggestion\rx\r```", "Use:\n```text\nx\n```"),
+    ("Use:\r\n~~~suggestion\r\nx", "Use:\n~~~text\nx"),
 ])
 def test_opening_suggestion_fences_are_neutralized(text, expected):
     assert neutralize_suggestion_fences(text) == expected

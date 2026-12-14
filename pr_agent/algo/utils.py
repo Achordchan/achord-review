@@ -255,7 +255,12 @@ _SUGGESTION_FENCE_RE = re.compile(
 
 
 def neutralize_suggestion_fences(text: str) -> str:
-    """Downgrade suggestion fences to plain ``text`` fences, keeping the fence itself intact."""
+    """Downgrade suggestion fences to plain ``text`` fences, keeping the fence itself intact.
+
+    Markdown ends a line at ``\\r\\n``, ``\\r`` or ``\\n``, but ``re.MULTILINE`` only knows ``\\n``,
+    so line endings are normalised first or a fence after a lone ``\\r`` would slip through.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     return _SUGGESTION_FENCE_RE.sub(r"\1\2text", text)
 
 
