@@ -118,7 +118,7 @@ class TestSeverityPrompt:
     """The severity field must appear only when the verdict feature is on."""
 
     @staticmethod
-    def _render(require_severity):
+    def _render(require_severity, require_suggested_fix=False):
         template = get_settings().pr_review_prompt.system
         variables = {
             "extra_instructions": "", "repo_context": "", "skills_context": "",
@@ -129,6 +129,7 @@ class TestSeverityPrompt:
             "require_todo_scan": False, "require_estimate_effort_to_review": True,
             "num_max_findings": 3, "num_pr_files": 1, "is_ai_metadata": False,
             "require_severity": require_severity,
+            "require_suggested_fix": require_suggested_fix,
         }
         return Environment(undefined=StrictUndefined).from_string(template).render(variables)
 
@@ -143,6 +144,21 @@ class TestSeverityPrompt:
         assert "severity: str = Field" in rendered
         for level in ("P0", "P1", "P2", "P3"):
             assert level in rendered
+
+
+class TestSuggestedFixPrompt:
+    """The suggested_fix field must appear only when require_suggested_fix is on."""
+
+    def test_suggested_fix_absent_when_disabled(self):
+        rendered = TestSeverityPrompt._render(True, require_suggested_fix=False)
+        assert "suggested_fix" not in rendered
+
+    def test_suggested_fix_present_when_enabled(self):
+        rendered = TestSeverityPrompt._render(True, require_suggested_fix=True)
+        assert "suggested_fix: str = Field" in rendered
+        assert "suggested_fix: |" in rendered
+        # the fix must stay minimal, or the next review just finds new edge cases in it
+        assert "smallest change" in rendered
 
 
 class TestSubmitVerdictGuards:

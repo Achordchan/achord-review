@@ -119,6 +119,9 @@ inline_key_issues=false
 dedup_carried_over_key_issues = true
 extra_instructions = ""
 num_max_findings = 3
+# Ask the model for a short "standard fix" on each finding (the smallest change that resolves it),
+# shown under the finding in the review, so whoever fixes the PR knows what will pass re-review.
+require_suggested_fix = true
 final_update_message = true
 # review labels
 enable_review_labels_security=true

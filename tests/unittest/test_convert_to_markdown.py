@@ -2,6 +2,7 @@
 import textwrap
 from unittest.mock import Mock
 
+from pr_agent.algo.types import FilePatchInfo
 from pr_agent.algo.utils import PRReviewHeader, _expand_minute_suffix, convert_to_markdown_v2
 from pr_agent.tools.pr_description import insert_br_after_x_chars
 
@@ -122,6 +123,46 @@ class TestConvertToMarkdown:
 
         assert convert_to_markdown_v2(input_data, git_provider=mock_git_provider).strip() == expected_output.strip()
         mock_git_provider.get_line_link.assert_called_with('src/utils.py', 30, 50)
+
+    @staticmethod
+    def _issue(**overrides):
+        issue = {
+            'relevant_file': 'src/utils.py',
+            'issue_header': 'Guard the empty list',
+            'issue_content': 'An empty list raises IndexError.',
+            'start_line': 30,
+            'end_line': 31,
+        }
+        issue.update(overrides)
+        return {'review': {'key_issues_to_review': [issue]}}
+
+    def test_suggested_fix_renders_below_the_details_summary(self):
+        git_provider = Mock()
+        git_provider.get_line_link.return_value = 'https://example/link'
+        files = [FilePatchInfo(base_file='', head_file='\n'.join(f'line{i}' for i in range(1, 40)),
+                               patch='', filename='src/utils.py')]
+
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Return early when `items` is empty.'),
+            git_provider=git_provider, files=files)
+
+        summary_end = output.index('</summary>')
+        assert output.index('<strong>Suggested fix:</strong> Return early when `items` is empty.') > summary_end
+
+    def test_suggested_fix_renders_without_a_line_link(self):
+        output = convert_to_markdown_v2(self._issue(suggested_fix='Return early.'), gfm_supported=False)
+
+        assert '**Suggested fix:** Return early.' in output
+
+    def test_missing_or_blank_suggested_fix_adds_no_label(self):
+        for issue in (self._issue(), self._issue(suggested_fix='  '), self._issue(suggested_fix=None)):
+            assert 'Suggested fix' not in convert_to_markdown_v2(issue)
+
+    def test_suggested_fix_cannot_become_a_one_click_suggestion(self):
+        output = convert_to_markdown_v2(self._issue(suggested_fix='Use:\n```suggestion\nreturn []\n```'))
+
+        assert '```suggestion' not in output
+        assert '```text' in output
 
     def test_ticket_compliance(self):
         input_data = {'review': {

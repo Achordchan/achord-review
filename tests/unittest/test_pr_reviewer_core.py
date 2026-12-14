@@ -237,6 +237,25 @@ def test_key_issues_are_published_on_their_lines_and_leave_the_summary():
     assert len(data["review"]["key_issues_to_review"]) == 1
 
 
+def test_inline_key_issue_carries_the_suggested_fix():
+    reviewer, data = _reviewer_with_findings(
+        _key_issue(suggested_fix="Release the lock in a `finally` block.\n```suggestion\nfinally:\n```"))
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    body = _published_comment(reviewer.git_provider)["body"]
+    assert "**Suggested fix:** Release the lock in a `finally` block." in body
+    assert "```suggestion" not in body
+
+
+def test_inline_key_issue_without_suggested_fix_has_no_label():
+    reviewer, data = _reviewer_with_findings(_key_issue())
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    assert "Suggested fix" not in _published_comment(reviewer.git_provider)["body"]
+
+
 def test_prepare_pr_review_does_not_publish_key_issues_inline_by_default():
     reviewer = _make_prediction_reviewer()
 

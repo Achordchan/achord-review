@@ -38,6 +38,7 @@ from pr_agent.algo.utils import (
     clean_review_message,
     convert_to_markdown_v2,
     format_severity_badge,
+    format_suggested_fix,
     github_action_output,
     load_yaml,
     show_relevant_configurations,
@@ -390,6 +391,7 @@ class PRReviewer:
             'require_security_review': get_settings().pr_reviewer.require_security_review,
             'require_todo_scan': get_settings().pr_reviewer.get("require_todo_scan", False),
             'require_severity': get_settings().pr_reviewer.get("enable_review_verdict", False),
+            'require_suggested_fix': get_settings().pr_reviewer.get("require_suggested_fix", False),
             'question_str': question_str,
             'answer_str': answer_str,
             "extra_instructions": get_settings().pr_reviewer.extra_instructions,
@@ -894,7 +896,7 @@ class PRReviewer:
         last_key = 'security_concerns'
         data = load_yaml(self.prediction.strip(),
                          keys_fix_yaml=["ticket_compliance_check", "estimated_effort_to_review_[1-5]:", "security_concerns:", "key_issues_to_review:",
-                                        "relevant_file:", "relevant_line:", "suggestion:"],
+                                        "relevant_file:", "relevant_line:", "suggestion:", "suggested_fix:"],
                          first_key=first_key, last_key=last_key)
         data, recovered_wrapper = recover_missing_review_wrapper(
             data, require_severity=get_settings().pr_reviewer.get("enable_review_verdict", False))
@@ -1014,6 +1016,9 @@ class PRReviewer:
         relevant_file = file.filename.strip()
         badge = format_severity_badge(issue.get("severity"), self.git_provider.is_supported("gfm_markdown"))
         body = f"{badge}**{issue_header}**\n\n{issue_content}" if issue_header else f"{badge}{issue_content}"
+        suggested_fix = format_suggested_fix(issue.get("suggested_fix"))
+        if suggested_fix:
+            body += f"\n\n**Suggested fix:** {suggested_fix}"
         return {"body": body,
                 "relevant_file": relevant_file,
                 "relevant_lines_start": start_line,

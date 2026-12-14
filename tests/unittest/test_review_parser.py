@@ -134,3 +134,13 @@ def test_preserves_already_wrapped_review_response():
 
     assert changed is False
     assert recovered is data
+
+
+@pytest.mark.parametrize("extra", [{}, {"suggested_fix": "Pass `timeout` to `probe()`."}])
+def test_suggested_fix_is_optional_and_preserved(extra):
+    data = {"key_issues_to_review": [_finding(**extra)], "security_concerns": "No"}
+
+    recovered, changed = recover_missing_review_wrapper(data, require_severity=True)
+
+    assert changed is True
+    assert recovered["review"]["key_issues_to_review"][0].get("suggested_fix") == extra.get("suggested_fix")

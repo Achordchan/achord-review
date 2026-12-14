@@ -245,6 +245,20 @@ def _expand_minute_suffix(text: str) -> str:
     return re.sub(r'(\d+)m\b', r'\1 minutes', text)
 
 
+_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
+
+
+def format_suggested_fix(value) -> str:
+    """Return a finding's suggested fix ready to render, or "" when the model gave none.
+
+    A ```suggestion fence would turn the text into a one-click GitHub commit of code the
+    reviewer only saw a hunk of, so it is downgraded to a plain fence like issue_content.
+    """
+    if not isinstance(value, str):
+        return ""
+    return _SUGGESTION_FENCE_RE.sub("```text", value.strip())
+
+
 SEVERITY_COLORS = {"P0": "red", "P1": "orange", "P2": "yellow", "P3": "blue"}
 SEVERITY_ICONS = {"P0": "\U0001F534", "P1": "\U0001F7E0", "P2": "\U0001F7E1", "P3": "\U0001F535"}
 
@@ -465,6 +479,7 @@ def convert_to_markdown_v2(output_data: dict,
                             issue_header = 'Possible Issue'  # Make the header less frightening
                         severity_badge = format_severity_badge(issue.get('severity'), gfm_supported)
                         issue_content = issue.get('issue_content', '').strip()
+                        suggested_fix = format_suggested_fix(issue.get('suggested_fix'))
                         try:
                             start_line = int(str(issue.get('start_line', 0)).strip())
                             end_line = int(str(issue.get('end_line', 0)).strip())
@@ -484,16 +499,24 @@ def convert_to_markdown_v2(output_data: dict,
                         if gfm_supported:
                             if reference_link is not None and len(reference_link) > 0:
                                 if relevant_lines_str:
-                                    issue_str = f"<details><summary>{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a>\n\n{issue_content}\n</summary>\n\n{relevant_lines_str}\n\n</details>"
+                                    # The fix goes below </summary>, never inside it: markdown in a
+                                    # <summary> does not render and a stray fence breaks the block.
+                                    fix_str = (f"<strong>Suggested fix:</strong> {suggested_fix}\n\n"
+                                               if suggested_fix else "")
+                                    issue_str = f"<details><summary>{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a>\n\n{issue_content}\n</summary>\n\n{fix_str}{relevant_lines_str}\n\n</details>"
                                 else:
                                     issue_str = f"{severity_badge}<a href='{reference_link}'><strong>{issue_header}</strong></a><br>{issue_content}"
                             else:
                                 issue_str = f"{severity_badge}<strong>{issue_header}</strong><br>{issue_content}"
+                            if suggested_fix and not relevant_lines_str:
+                                issue_str += f"\n\n<strong>Suggested fix:</strong> {suggested_fix}"
                         else:
                             if reference_link is not None and len(reference_link) > 0:
                                 issue_str = f"{severity_badge}[**{issue_header}**]({reference_link})\n\n{issue_content}\n\n"
                             else:
                                 issue_str = f"{severity_badge}**{issue_header}**\n\n{issue_content}\n\n"
+                            if suggested_fix:
+                                issue_str += f"**Suggested fix:** {suggested_fix}\n\n"
                         markdown_text += f"{issue_str}\n\n"
                     except Exception as e:
                         get_logger().exception(f"Failed to process 'Recommended focus areas for review': {e}")

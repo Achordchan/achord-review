@@ -111,6 +111,9 @@ class KeyIssuesComponentLink(BaseModel):
     issue_header: str = Field(description="One or two word title for the issue. For example: 'Possible Bug', etc.")
 {%- endif %}
     issue_content: str = Field(description="A short and concise description of the issue, why it matters, and the specific scenario or input that triggers it. Do not mention line numbers in this field.")
+{%- if require_suggested_fix %}
+    suggested_fix: str = Field(description="The standard fix for this issue, written so the author can apply it directly: the smallest change that resolves exactly this issue, and what the code must do for the issue to count as resolved. At most 3 sentences; inline code in backticks is fine, but no code blocks. Do not propose refactors, new abstractions, or extra defensive handling beyond this issue. If the right fix depends on code outside the diff, say what must be checked instead of inventing an implementation.")
+{%- endif %}
     start_line: int = Field(description="The start line that corresponds to this issue in the relevant file")
     end_line: int = Field(description="The end line that corresponds to this issue in the relevant file")
 
@@ -210,6 +213,10 @@ review:
 {%- endif %}
       issue_content: |
         ...
+{%- if require_suggested_fix %}
+      suggested_fix: |
+        ...
+{%- endif %}
       start_line: 12
       end_line: 14
     - ...
@@ -352,6 +359,10 @@ review:
 {%- endif %}
       issue_content: |
         ...
+{%- if require_suggested_fix %}
+      suggested_fix: |
+        ...
+{%- endif %}
       start_line: ...
       end_line: ...
     - ...
