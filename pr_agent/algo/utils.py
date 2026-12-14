@@ -255,6 +255,21 @@ _SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 _LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 
 
+# A code span: a backtick run, then content, then the same run (CommonMark's rule, simplified).
+_CODE_SPAN_RE = re.compile(r"(`+).+?\1")
+
+
+def _escape_html_outside_code(text: str) -> str:
+    """Escape ``<``, ``>`` and ``&`` except inside code spans, which already render literally."""
+    parts, pos = [], 0
+    for span in _CODE_SPAN_RE.finditer(text):
+        parts.append(html.escape(text[pos:span.start()], quote=False))
+        parts.append(span.group(0))
+        pos = span.end()
+    parts.append(html.escape(text[pos:], quote=False))
+    return "".join(parts)
+
+
 def neutralize_suggestion_fences(text: str) -> str:
     return _SUGGESTION_FENCE_RE.sub("```text", text)
 
@@ -265,11 +280,14 @@ def format_suggested_fix(value, html: bool = False) -> str:
     The prompt asks for at most three sentences with no code blocks, and the fix is rendered as
     exactly that: one line. On a single line after the label no fence, list or quote can open,
     so a malformed fix can never swallow the rest of the review. Only line breaks become spaces;
-    other whitespace is kept, since inline code such as `replace("  ", " ")` depends on it.
+    other whitespace is kept, since inline code such as `replace("  ", " ")` depends on it. Raw
+    HTML outside code spans is escaped, so a fix mentioning `<details>` cannot restructure the
+    review it sits in.
     """
     if not isinstance(value, str):
         return ""
     fix = neutralize_suggestion_fences(_LINE_BREAK_RE.sub(" ", value.strip()))
+    fix = _escape_html_outside_code(fix)
     if not fix:
         return ""
     label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"

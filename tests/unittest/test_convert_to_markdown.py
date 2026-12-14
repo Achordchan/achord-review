@@ -178,21 +178,28 @@ class TestConvertToMarkdown:
         assert '```suggestion' not in output
         assert '```text' in output
 
-    @pytest.mark.parametrize("fix", [
-        '```python\nreturn []\n```',
-        '~~~python\nreturn []',
-        '- ~~~suggestion\n  return []\n  ~~~',
-        '> ```python\n> return []\n> ```',
-        'Use:\r```suggestion\rreturn []',
+    @pytest.mark.parametrize("fix,expected", [
+        ('```python\nreturn []\n```', '```python return [] ```'),
+        ('~~~python\nreturn []', '~~~python return []'),
+        ('- ~~~suggestion\n  return []\n  ~~~', '- ~~~suggestion return [] ~~~'),
+        ('> ```python\n> return []\n> ```', '&gt; ```python > return [] > ```'),
+        ('Use:\r```suggestion\rreturn []', 'Use: ```text return []'),
+        ('Use:\r\nthis', 'Use: this'),
     ])
-    def test_fix_renders_as_one_line_so_no_block_can_open(self, fix):
+    def test_fix_renders_as_one_line_so_no_block_can_open(self, fix, expected):
         for gfm, label in ((True, '<strong>Suggested fix:</strong>'), (False, '**Suggested fix:**')):
             output = convert_to_markdown_v2(self._issue(suggested_fix=fix), gfm_supported=gfm)
 
-            line = next(line for line in output.splitlines() if label in line)
-            assert '\r' not in line
-            assert line.split(label, 1)[1].startswith(' ')
+            assert f'{label} {expected}\n' in output.replace('\r', '<CR>') + '\n'
             assert '```suggestion' not in output
+
+    def test_fix_cannot_inject_html_structure(self):
+        output = convert_to_markdown_v2(
+            self._issue(suggested_fix='Wrap the example in <details>, e.g. `<details><summary>x`.'))
+
+        assert ('<strong>Suggested fix:</strong> Wrap the example in &lt;details&gt;, '
+                'e.g. `<details><summary>x`.') in output
+        assert 'Wrap the example in <details>' not in output
 
     def test_fix_keeps_whitespace_inside_inline_code(self):
         output = convert_to_markdown_v2(
