@@ -153,65 +153,94 @@ def _clean_markup(text: str) -> str:
     return html.unescape(text).replace("\u00a0", " ")
 
 
-def _split_fences(text: str) -> list:
-    """Split text into ("code", block) and ("prose", chunk) pieces at fenced code blocks.
+def _backtick_runs(line: str) -> dict:
+    """Start positions of every backtick run in a line, keyed by the run's length."""
+    runs, position, length = {}, 0, len(line)
+    while True:
+        position = line.find("`", position)
+        if position == -1:
+            return runs
+        end = position
+        while end < length and line[end] == "`":
+            end += 1
+        runs.setdefault(end - position, []).append(position)
+        position = end
 
-    A fence closes on a line of the same character, at least as long and with nothing after
-    it; an unclosed fence runs to the end, as in CommonMark. One pass over the lines.
+
+def _visible_pieces(text: str) -> list:
+    """Split text into what a Markdown reader sees: ("code", piece) and ("prose", piece).
+
+    One pass, line by line, keeping three states the way CommonMark does:
+    - a fenced block opens at the start of a line outside a hidden comment, and closes on a
+      line of the same character, at least as long, with nothing after it; unclosed, it runs
+      to the end;
+    - a hidden HTML comment opens at a "<!--" that has a "-->" somewhere after it, and drops
+      everything up to that "-->" - fences inside it included; an unclosed "<!--" is text;
+    - an inline code span opens at a backtick run and closes at the next run of the same
+      length on that line; without one, the backticks are text.
+    A comment inside a fenced block or a code span is code, shown as written. Each search
+    resumes past what it scanned, so the work stays linear in the text.
     """
-    pieces, prose, block, fence = [], [], [], None
+    pieces = []
+    last_close = text.rfind("-->")
+    fence, in_comment, offset = None, False, 0
     for line in text.split("\n"):
-        match = _FENCE_LINE_RE.fullmatch(line)
-        if fence is None:
-            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
-                if prose:
-                    pieces.append(("prose", "\n".join(prose)))
-                    prose = []
-                fence, block = match.group(1), [line]
-            else:
-                prose.append(line)
+        line_start, offset = offset, offset + len(line) + 1
+        if fence is not None:
+            pieces.append(("code", line + "\n"))
+            match = _FENCE_LINE_RE.fullmatch(line)
+            if (match and not match.group(2).strip() and match.group(1)[0] == fence[0]
+                    and len(match.group(1)) >= len(fence)):
+                fence = None
             continue
-        block.append(line)
-        closing = match.group(1) if match and not match.group(2).strip() else ""
-        if closing and closing[0] == fence[0] and len(closing) >= len(fence):
-            pieces.append(("code", "\n".join(block)))
-            fence, block = None, []
-    if fence is not None:
-        pieces.append(("code", "\n".join(block)))
-    if prose:
-        pieces.append(("prose", "\n".join(prose)))
+        if not in_comment:
+            match = _FENCE_LINE_RE.fullmatch(line)
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence = match.group(1)
+                pieces.append(("code", line + "\n"))
+                continue
+        runs, used = None, {}
+        position, start, length = 0, 0, len(line)
+        while position < length:
+            if in_comment:
+                close = line.find("-->", position)
+                if close == -1:
+                    position = start = length
+                    break
+                in_comment = False
+                position = start = close + 3
+                continue
+            char = line[position]
+            if char == "`":
+                if runs is None:
+                    runs = _backtick_runs(line)
+                run_end = position
+                while run_end < length and line[run_end] == "`":
+                    run_end += 1
+                run = run_end - position
+                starts = runs.get(run, [])
+                index = used.get(run, 0)
+                while index < len(starts) and starts[index] < run_end:
+                    index += 1
+                used[run] = index
+                if index < len(starts):
+                    close_end = starts[index] + run
+                    used[run] = index + 1
+                    pieces.append(("prose", line[start:position]))
+                    pieces.append(("code", line[position:close_end]))
+                    position = start = close_end
+                else:
+                    position = run_end
+                continue
+            if char == "<" and line.startswith("<!--", position) and line_start + position + 4 <= last_close:
+                pieces.append(("prose", line[start:position]))
+                in_comment = True
+                position = start = position + 4
+                continue
+            position += 1
+        if not in_comment:
+            pieces.append(("prose", line[start:] + "\n"))
     return pieces
-
-
-def _clean_prose(text: str) -> str:
-    """Clean text outside fenced blocks: drop hidden HTML comments, keep inline code as written.
-
-    One left-to-right pass: whichever of a code span or an HTML comment starts first wins, as
-    in Markdown, so a hidden comment containing backticks is dropped whole and a comment shown
-    inside a code span is kept. Each search resumes past what it scanned, so it stays linear.
-    """
-    out, start, position, length = [], 0, 0, len(text)
-    comments_possible = "-->" in text
-    while position < length:
-        char = text[position]
-        if char == "`":
-            end = text.find("`", position + 1)
-            if end != -1 and "\n" not in text[position + 1:end] and end > position + 1:
-                out.append(_clean_markup(text[start:position]))
-                out.append(text[position:end + 1])
-                position = start = end + 1
-                continue
-        elif char == "<" and comments_possible and text.startswith("<!--", position):
-            end = text.find("-->", position + 4)
-            if end == -1:
-                comments_possible = False
-            else:
-                out.append(_clean_markup(text[start:position]))
-                position = start = end + 3
-                continue
-        position += 1
-    out.append(_clean_markup(text[start:]))
-    return "".join(out)
 
 
 def _collapse_blank_lines(text: str) -> str:
@@ -229,14 +258,14 @@ def _collapse_blank_lines(text: str) -> str:
 
 
 def clean_comment_text(body: str) -> str:
-    """Reduce a posted comment to the text a reader sees: no markers or layout tags.
+    """Reduce a posted comment to the text a reader sees: no hidden comments or layout tags.
 
-    Code is left exactly as written, so an HTML comment, tag or entity the author shows inside
-    inline code or a fenced block keeps its meaning; a hidden HTML comment is dropped whole,
-    whatever it contains. Line endings are normalised first, so CRLF text is read the same.
+    Code is left exactly as written, so an HTML comment, tag or entity shown inside inline
+    code or a fenced block keeps its meaning; a hidden HTML comment is dropped whole, fenced
+    examples inside it included. Line endings are normalised first, so CRLF text reads the same.
     """
     text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = "\n".join(block if kind == "code" else _clean_prose(block) for kind, block in _split_fences(text))
+    text = "".join(piece if kind == "code" else _clean_markup(piece) for kind, piece in _visible_pieces(text))
     return _collapse_blank_lines(text)
 
 
@@ -439,6 +468,12 @@ def get_previous_rounds(git_provider) -> str:
     except (TypeError, ValueError):
         max_chars = DEFAULT_MAX_CHARS
     if max_chars <= 0:
+        return ""
+    # The system prompt's rules refer to a record carried in the user prompt. A customised
+    # user template without that slot would leave the rules pointing at nothing, so the
+    # feature stays off for it.
+    if "previous_rounds" not in (get_settings().get("pr_review_prompt.user", "") or ""):
+        get_logger().info("The review user prompt has no previous_rounds slot; reviewing without earlier rounds")
         return ""
     try:
         # The record is made of PR comments: a provider that cannot read them has none.

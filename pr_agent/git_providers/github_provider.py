@@ -1687,17 +1687,20 @@ class GithubProvider(GitProvider):
             # past review. No record is safer than a forgeable one.
             get_logger().info("Bot login is unknown; reviewing without earlier rounds")
             return PreviousReviewRounds()
-        author = getattr(getattr(self.pr, "user", None), "login", "") or ""
+        # GitHub logins are case-insensitive; compare them folded.
+        own_login = own_login.casefold()
+        author = (getattr(getattr(self.pr, "user", None), "login", "") or "").casefold()
 
         def _login(item: dict) -> str:
-            return (item.get("user") or {}).get("login") or ""
+            return ((item.get("user") or {}).get("login") or "").casefold()
 
         def _is_own(item: dict) -> bool:
             return _login(item) == own_login
 
         def _is_author(item: dict) -> bool:
-            login = _login(item)
-            return bool(author) and login == author and login != own_login
+            # With a personal token on the author's own PR the two logins coincide: the bot's
+            # reviews are then told apart by their markers, and everything else is the author's.
+            return bool(author) and _login(item) == author
 
         pr_api_url = f"{self.base_url}/repos/{self.repo}/pulls/{self.pr_num}"
         issue_api_url = f"{self.base_url}/repos/{self.repo}/issues/{self.pr_num}"
@@ -1734,17 +1737,16 @@ class GithubProvider(GitProvider):
         author_comments = []
         for comment in self._list_pr_json(f"{issue_api_url}/comments"):
             body = comment.get("body") or ""
-            if _is_own(comment):
-                if comment_matches_any_identity(body, identities):
-                    # The persistent comment is edited in place on every review: its content is
-                    # the latest review's, so it sits in the timeline at its last edit, while
-                    # its creation still marks when reviewing began (see PreviousRound.started_at).
-                    created_at = _parse_github_time(comment.get("created_at"))
-                    rounds.append(PreviousRound(
-                        submitted_at=_parse_github_time(comment.get("updated_at")) or created_at,
-                        created_at=created_at,
-                        summary=body,
-                    ))
+            if _is_own(comment) and comment_matches_any_identity(body, identities):
+                # The persistent comment is edited in place on every review: its content is
+                # the latest review's, so it sits in the timeline at its last edit, while
+                # its creation still marks when reviewing began (see PreviousRound.started_at).
+                created_at = _parse_github_time(comment.get("created_at"))
+                rounds.append(PreviousRound(
+                    submitted_at=_parse_github_time(comment.get("updated_at")) or created_at,
+                    created_at=created_at,
+                    summary=body,
+                ))
                 continue
             # An author comment quoting an earlier review is still the author's own words.
             if _is_author(comment) and not is_bare_review_request(body):

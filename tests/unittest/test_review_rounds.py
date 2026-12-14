@@ -249,6 +249,38 @@ class TestGithubGathering:
         assert history.changed_files_since_last_review is None
         assert "No files changed" not in render_previous_rounds(history, 16000)
 
+    def test_self_review_with_a_personal_token_keeps_author_replies(self):
+        settings = get_settings()
+        original = settings.get("github_app.bot_user", "")
+        settings.set("github_app.bot_user", "")
+        try:
+            verdict = _review(7, "s\n<!-- pr-agent-review-verdict: 1111111 -->", "1111111", _t(9), login=AUTHOR)
+            pr = _PR(reviews=[verdict],
+                     comments=[_inline(1, _finding_body("Leak"), _t(9), login=AUTHOR, review_id=7),
+                               _inline(2, "Declined: closed by the caller.", _t(10), login=AUTHOR, reply_to=1)],
+                     issue_comments=[_issue_comment("Kept the retry on purpose: the API is flaky.", _t(11))])
+            provider = _provider(pr)
+            provider.github_user_id = AUTHOR
+            history = provider.get_previous_review_rounds()
+        finally:
+            settings.set("github_app.bot_user", original)
+        assert len(history.rounds) == 1 and len(history.rounds[0].findings) == 1
+        assert [r.body for r in history.author_replies] == ["Declined: closed by the caller."]
+        assert [c.body for c in history.author_comments] == ["Kept the retry on purpose: the API is flaky."]
+
+    def test_logins_compare_case_insensitively(self):
+        settings = get_settings()
+        original = settings.get("github_app.bot_user", "")
+        settings.set("github_app.bot_user", "Achord-Review[BOT]")
+        try:
+            pr = _PR(reviews=[_review(1, "s\n<!-- pr-agent-review-verdict: 1111111 -->", "1111111", _t(9))],
+                     issue_comments=[_issue_comment("Declined: by design.", _t(10), login="ALICE")])
+            history = _provider(pr).get_previous_review_rounds()
+        finally:
+            settings.set("github_app.bot_user", original)
+        assert len(history.rounds) == 1
+        assert [c.body for c in history.author_comments] == ["Declined: by design."]
+
     def test_pending_review_is_not_published_history(self, bot_user):
         marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
         pending = {"id": 5, "body": marker, "commit_id": "1111111", "state": "PENDING", "user": _user(BOT)}
@@ -431,6 +463,26 @@ class TestRendering:
         _finding_title_of(body)
         assert time.monotonic() - started < 2
 
+    def test_hidden_comment_hides_the_fence_inside_it(self):
+        body = "Visible.\n<!--\n```python\nsecret()\n```\n-->\nAfter."
+        cleaned = clean_comment_text(body)
+        assert "secret" not in cleaned and "```" not in cleaned
+        assert cleaned.startswith("Visible.") and cleaned.endswith("After.")
+
+    def test_fence_keeps_the_comment_inside_it(self):
+        body = "```html\n<!-- shown\n-->\n```\nAfter <!-- hidden --> text."
+        cleaned = clean_comment_text(body)
+        assert "<!-- shown\n-->" in cleaned
+        assert "hidden" not in cleaned and "After  text." in cleaned
+
+    def test_code_span_closes_on_an_equal_run(self):
+        cleaned = clean_comment_text("Use `` `<details>` `` literally, and <b>this</b>.")
+        assert "`` `<details>` ``" in cleaned
+        assert "and this." in cleaned
+
+    def test_unclosed_comment_opener_is_text(self):
+        assert clean_comment_text("a <!-- b") == "a <!-- b"
+
     def test_crlf_fenced_code_is_kept(self):
         body = "Example:\r\n```html\r\n<!-- keep --><b>x</b>\r\n```\r\nafter <b>bold</b>"
         cleaned = clean_comment_text(body)
@@ -502,6 +554,17 @@ class TestGating:
     @pytest.mark.parametrize("error", [NotImplementedError(), RuntimeError("API down")])
     def test_provider_errors_yield_empty(self, error, max_chars):
         assert get_previous_rounds(_NoHistoryProvider(error=error)) == ""
+
+    def test_custom_user_prompt_without_the_slot_disables_it(self, max_chars):
+        settings = get_settings()
+        original = settings.pr_review_prompt.user
+        settings.set("pr_review_prompt.user", "Title: {{ title }}\n{{ diff }}")
+        try:
+            provider = _NoHistoryProvider(history=_history(1))
+            assert get_previous_rounds(provider) == ""
+            assert provider.calls == 0
+        finally:
+            settings.set("pr_review_prompt.user", original)
 
     def test_base_provider_default_has_no_history(self):
         assert GitProvider.get_previous_review_rounds(MagicMock()) is None
