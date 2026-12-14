@@ -248,6 +248,18 @@ def test_inline_key_issue_carries_the_suggested_fix():
     assert "```suggestion" not in body
 
 
+def test_inline_key_issue_neutralizes_tilde_suggestion_fences():
+    reviewer, data = _reviewer_with_findings(_key_issue(
+        issue_content="Lock leaks.\n~~~suggestion\nfinally:\n~~~",
+        suggested_fix="~~~~suggestion\nfinally:\n~~~~"))
+
+    reviewer._publish_key_issues_as_inline_comments(data)
+
+    body = _published_comment(reviewer.git_provider)["body"]
+    assert "suggestion" not in body
+    assert "**Suggested fix:**\n\n~~~~text" in body
+
+
 def test_inline_key_issue_without_suggested_fix_has_no_label():
     reviewer, data = _reviewer_with_findings(_key_issue())
 

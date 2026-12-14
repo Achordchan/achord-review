@@ -176,6 +176,19 @@ class TestConvertToMarkdown:
         assert '```suggestion' not in output
         assert '```text' in output
 
+    def test_tilde_suggestion_fence_is_neutralized(self):
+        output = convert_to_markdown_v2(self._issue(suggested_fix='Use:\n~~~suggestion\nreturn []\n~~~'))
+
+        assert '~~~suggestion' not in output
+        assert '~~~text' in output
+
+    def test_fix_opening_with_a_fence_starts_on_its_own_paragraph(self):
+        for gfm, label in ((True, '<strong>Suggested fix:</strong>'), (False, '**Suggested fix:**')):
+            output = convert_to_markdown_v2(
+                self._issue(suggested_fix='```python\nreturn []\n```'), gfm_supported=gfm)
+
+            assert f'{label}\n\n```python\nreturn []\n```' in output
+
     def test_ticket_compliance(self):
         input_data = {'review': {
             'ticket_compliance_check': [

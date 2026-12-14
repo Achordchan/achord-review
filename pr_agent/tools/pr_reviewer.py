@@ -4,7 +4,6 @@ import datetime
 import html
 import math
 import os
-import re
 import uuid
 from functools import partial
 from typing import Callable, List, Optional, Tuple
@@ -41,6 +40,7 @@ from pr_agent.algo.utils import (
     format_suggested_fix,
     github_action_output,
     load_yaml,
+    neutralize_suggestion_fences,
     show_relevant_configurations,
     show_run_details,
 )
@@ -71,7 +71,6 @@ def _load_audit_start_timeout_seconds() -> float:
 
 AUDIT_START_TIMEOUT_SECONDS = _load_audit_start_timeout_seconds()
 AUDIT_TERMINAL_TIMEOUT_SECONDS = AUDIT_START_TIMEOUT_SECONDS
-_SUGGESTION_FENCE_RE = re.compile(r"```[ \t]*suggestion\b", re.IGNORECASE)
 _AUDIT_BACKGROUND_TASKS: set[asyncio.Task] = set()
 _AUDIT_START_TASKS: dict[str, asyncio.Task] = {}
 
@@ -986,7 +985,7 @@ class PRReviewer:
         if not isinstance(issue, dict):
             return None
         relevant_file = (issue.get("relevant_file") or "").strip()
-        issue_content = _SUGGESTION_FENCE_RE.sub("```text", (issue.get("issue_content") or "").strip())
+        issue_content = neutralize_suggestion_fences((issue.get("issue_content") or "").strip())
         issue_header = (issue.get("issue_header") or "").strip()
         if issue_header.lower() == "possible bug":
             issue_header = "Possible Issue"
@@ -1018,7 +1017,7 @@ class PRReviewer:
         body = f"{badge}**{issue_header}**\n\n{issue_content}" if issue_header else f"{badge}{issue_content}"
         suggested_fix = format_suggested_fix(issue.get("suggested_fix"))
         if suggested_fix:
-            body += f"\n\n**Suggested fix:** {suggested_fix}"
+            body += f"\n\n{suggested_fix}"
         return {"body": body,
                 "relevant_file": relevant_file,
                 "relevant_lines_start": start_line,
