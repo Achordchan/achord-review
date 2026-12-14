@@ -246,14 +246,18 @@ def _expand_minute_suffix(text: str) -> str:
 
 
 # Any fence length, backtick or tilde: GitHub offers a ```suggestion / ~~~suggestion block as a
-# one-click commit, which must never happen for code the reviewer only saw a hunk of.
-_SUGGESTION_FENCE_RE = re.compile(r"(`{3,}|~{3,})[ \t]*suggestion\b", re.IGNORECASE)
+# one-click commit, which must never happen for code the reviewer only saw a hunk of. Only an
+# opening fence counts - at line start, after any indentation, blockquote or list markers - so a
+# literal `~~~suggestion` mentioned in prose or inline code keeps its meaning.
+_SUGGESTION_FENCE_RE = re.compile(
+    r"^((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})[ \t]*suggestion\b",
+    re.IGNORECASE | re.MULTILINE)
 _LEADING_FENCE_RE = re.compile(r"`{3,}|~{3,}")
 
 
 def neutralize_suggestion_fences(text: str) -> str:
     """Downgrade suggestion fences to plain ``text`` fences, keeping the fence itself intact."""
-    return _SUGGESTION_FENCE_RE.sub(r"\1text", text)
+    return _SUGGESTION_FENCE_RE.sub(r"\1\2text", text)
 
 
 def format_suggested_fix(value, html: bool = False) -> str:

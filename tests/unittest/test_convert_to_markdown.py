@@ -2,8 +2,15 @@
 import textwrap
 from unittest.mock import Mock
 
+import pytest
+
 from pr_agent.algo.types import FilePatchInfo
-from pr_agent.algo.utils import PRReviewHeader, _expand_minute_suffix, convert_to_markdown_v2
+from pr_agent.algo.utils import (
+    PRReviewHeader,
+    _expand_minute_suffix,
+    convert_to_markdown_v2,
+    neutralize_suggestion_fences,
+)
 from pr_agent.tools.pr_description import insert_br_after_x_chars
 
 """
@@ -389,3 +396,23 @@ class TestExpandMinuteSuffix:
     def test_minute_suffix_in_compound_estimate(self):
         """'2h 30m' becomes '2h 30 minutes' (only the minute part is replaced)."""
         assert _expand_minute_suffix("2h 30m") == "2h 30 minutes"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("```suggestion\nx\n```", "```text\nx\n```"),
+    ("Use:\n  ~~~~ Suggestion\nx\n~~~~", "Use:\n  ~~~~text\nx\n~~~~"),
+    ("> ```suggestion\n> x", "> ```text\n> x"),
+    ("- ```suggestion\n  x", "- ```text\n  x"),
+    ("1. ~~~suggestion\n   x", "1. ~~~text\n   x"),
+])
+def test_opening_suggestion_fences_are_neutralized(text, expected):
+    assert neutralize_suggestion_fences(text) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "Make the parser recognize `~~~suggestion` fences.",
+    "Markdown such as ```suggestion is only special at line start.",
+    "`~~~suggestion` is the tilde form.",
+])
+def test_literal_suggestion_syntax_in_prose_is_kept(text):
+    assert neutralize_suggestion_fences(text) == text
