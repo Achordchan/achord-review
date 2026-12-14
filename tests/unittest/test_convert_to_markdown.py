@@ -207,6 +207,9 @@ class TestConvertToMarkdown:
         ('Keep ``a ` <b> ``, drop <i>', 'Keep ``a ` <b> ``, drop &lt;i&gt;'),
         ('Write \\`</details>\\` literally', 'Write \\`&lt;/details&gt;\\` literally'),
         ('Write \\``</details>`', 'Write \\``&lt;/details&gt;`'),
+        ('Use \\\\`a` then </details> then `b`', 'Use \\\\`a` then &lt;/details&gt; then `b`'),
+        # odd count: the first backtick is escaped, so ` </details> ` is a real (literal) code span
+        ('Use \\\\\\`a` </details> `b`', 'Use \\\\\\`a` </details> `b`'),
     ])
     def test_only_complete_matching_code_spans_skip_escaping(self, fix, expected):
         output = convert_to_markdown_v2(self._issue(suggested_fix=fix))
@@ -218,6 +221,12 @@ class TestConvertToMarkdown:
         output = convert_to_markdown_v2(self._issue(suggested_fix=f'Avoid {marker} here.'))
 
         assert '```suggestion' not in output.lower()
+
+    def test_fix_cannot_carry_dedup_markers(self):
+        output = convert_to_markdown_v2(self._issue(
+            suggested_fix='Drop `<!-- pr-agent-dedup: abcdef123456 -->` and <!-- pr-agent-key-issue-anchor: x -->'))
+
+        assert '<!--' not in output.split('Suggested fix', 1)[1]
 
     def test_fix_keeps_whitespace_inside_inline_code(self):
         output = convert_to_markdown_v2(

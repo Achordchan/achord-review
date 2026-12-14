@@ -258,9 +258,12 @@ _LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 # A code span: a complete backtick run, content, then a complete run of the same length. This
 # only has to be conservative, not a full CommonMark parser: text wrongly taken for plain text
 # just shows `&lt;` inside code, while text wrongly taken for code would let raw HTML through.
-# So an opening run must not follow a backslash (an escaped backtick is literal) or a backtick,
-# and a longer run (`x``) never counts as the closing one.
-_CODE_SPAN_RE = re.compile(r"(?<![`\\])(`+)(?!`).+?(?<!`)\1(?!`)")
+# So an opening run must follow an even number of backslashes (an odd count escapes it) and no
+# backtick, and a longer run (`x``) never counts as the closing one.
+_CODE_SPAN_RE = re.compile(r"(?<![`\\])(?:\\\\)*(`+)(?!`).+?(?<!`)\1(?!`)")
+# Inline comments carry `<!-- pr-agent-... -->` metadata that later reviews read back from the
+# raw body, code spans included, so a fix may never contain an HTML comment opener.
+_HTML_COMMENT_OPEN = "<!--"
 
 
 def _escape_html_outside_code(text: str) -> str:
@@ -291,7 +294,7 @@ def format_suggested_fix(value, html: bool = False) -> str:
     if not isinstance(value, str):
         return ""
     fix = neutralize_suggestion_fences(_LINE_BREAK_RE.sub(" ", value.strip()))
-    fix = _escape_html_outside_code(fix)
+    fix = _escape_html_outside_code(fix).replace(_HTML_COMMENT_OPEN, "&lt;!--")
     if not fix:
         return ""
     label = "<strong>Suggested fix:</strong>" if html else "**Suggested fix:**"

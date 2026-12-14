@@ -12,7 +12,7 @@ the latest GitHub release tag to decide whether an update is available.
 
 import os
 
-APP_VERSION = "0.0.15"
+APP_VERSION = "0.0.16"
 
 
 def get_app_version() -> str:
