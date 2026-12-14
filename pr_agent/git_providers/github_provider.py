@@ -19,10 +19,14 @@ from starlette_context import context
 
 from ..algo.file_filter import filter_ignored
 from ..algo.git_patch_processing import extract_hunk_headers
-from ..algo.inline_comment_dedup import (body_fingerprint, body_with_markers,
+from ..algo.inline_comment_dedup import (KEY_ISSUE_LOCATION_MARKER_RE,
+                                         body_fingerprint, body_with_markers,
                                          code_fingerprint,
                                          get_inline_comment_store, has_marker)
 from ..algo.language_handler import is_valid_file
+from ..algo.review_rounds import (AuthorComment, AuthorReply, PreviousFinding,
+                                  PreviousReviewRounds, PreviousRound, as_utc,
+                                  is_bare_review_request, looks_like_bot_output)
 from ..algo.types import EDIT_TYPE
 from ..algo.utils import (Range, clip_tokens, comment_matches_any_identity,
                           find_line_number_of_relevant_line_in_file,
@@ -35,8 +39,14 @@ from .git_provider import (MAX_FILES_ALLOWED_FULL, FilePatchInfo, GitProvider,
                            IncrementalPR, OwnVerdict, get_cached_global_settings)
 
 
+def _last_written(comment: dict):
+    """When a comment's current text was written: GitHub returns the latest edit's body."""
+    return _parse_github_time(comment.get("updated_at")) or _parse_github_time(comment.get("created_at"))
+
+
 def _next_page_url(headers: dict) -> str:
-    link = headers.get("Link", "")
+    # PyGithub's requester lower-cases response header names; a raw response keeps "Link".
+    link = next((value for name, value in (headers or {}).items() if str(name).lower() == "link"), "")
     if not link:
         return ""
     for part in link.split(","):
@@ -46,6 +56,18 @@ def _next_page_url(headers: dict) -> str:
     return ""
 
 
+def _parse_github_time(value) -> Optional[datetime]:
+    """A GitHub API timestamp ("2026-12-10T09:00:00Z") as an aware datetime, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+# The compare endpoint lists at most this many changed files.
+_COMPARE_FILES_LIMIT = 300
 VERDICT_MARKER = "<!-- pr-agent-review-verdict"
 VERDICT_MARKER_RE = re.compile(r"<!-- pr-agent-review-verdict(?::\s*([0-9a-f]{7,40}))? -->")
 
@@ -1630,6 +1652,180 @@ class GithubProvider(GitProvider):
         except Exception as e:
             get_logger().exception(f"Failed to auto-approve, error: {e}")
             return False
+
+    def _own_login(self) -> str:
+        """Login this bot posts as: the configured App bot user, else the token's user."""
+        bot_user = get_settings().get("github_app.bot_user", "") or ""
+        if bot_user:
+            return bot_user
+        try:
+            return self.get_user_id() or ""
+        except Exception:
+            return ""
+
+    def _list_pr_json(self, url: str) -> list:
+        """Every item of a paginated GitHub list endpoint, as the JSON dicts GitHub sent.
+
+        PyGithub builds list items lazily, so reading a field the list payload left unset
+        (e.g. in_reply_to_id on a top-level comment, or raw_data) costs one request per item.
+        """
+        items = []
+        url = f"{url}{'&' if '?' in url else '?'}per_page=100"
+        while url:
+            headers, data = self.pr._requester.requestJsonAndCheck("GET", url)
+            items.extend(item for item in (data or []) if isinstance(item, dict))
+            url = _next_page_url(headers or {})
+        return items
+
+    def get_previous_review_rounds(self) -> PreviousReviewRounds:
+        """This bot's earlier reviews of the PR, their inline findings, and the author's replies.
+
+        A round is a bot review carrying the verdict marker (single-review submission), or the
+        persistent review comment on the older path; inline findings are matched to the review
+        they were posted with. Bot content must carry its markers and come from the bot's login,
+        so a marker pasted by someone else is not taken for a past review; when that login is
+        unknown there is no record at all.
+        """
+        own_login = self._own_login()
+        if not own_login:
+            # Without the bot's login, a marker copied into anyone's comment would pass for a
+            # past review. No record is safer than a forgeable one.
+            get_logger().info("Bot login is unknown; reviewing without earlier rounds")
+            return PreviousReviewRounds()
+        # GitHub logins are case-insensitive; compare them folded.
+        own_login = own_login.casefold()
+        author = (getattr(getattr(self.pr, "user", None), "login", "") or "").casefold()
+
+        def _login(item: dict) -> str:
+            return ((item.get("user") or {}).get("login") or "").casefold()
+
+        def _is_own(item: dict) -> bool:
+            return _login(item) == own_login
+
+        # With a personal token on the author's own PR the two logins coincide: the bot's
+        # reviews are then told apart by their markers, and its other recognisable output is
+        # left out of the author's words (see looks_like_bot_output for what is not caught).
+        author_is_bot = bool(author) and author == own_login
+
+        def _is_author(item: dict) -> bool:
+            if not author or _login(item) != author:
+                return False
+            return not (author_is_bot and looks_like_bot_output(item.get("body") or ""))
+
+        pr_api_url = f"{self.base_url}/repos/{self.repo}/pulls/{self.pr_num}"
+        issue_api_url = f"{self.base_url}/repos/{self.repo}/issues/{self.pr_num}"
+
+        rounds_by_review_id = {}
+        rounds = []
+        # Every inline comment belongs to a review. Only reviews listed here as submitted are
+        # part of the published record: a pending one is a draft only its author sees, and one
+        # started after this listing is unknown, so both are left out.
+        submitted_at_by_review_id = {}
+        for review in self._list_pr_json(f"{pr_api_url}/reviews"):
+            if review.get("state") == "PENDING" or not review.get("submitted_at"):
+                continue
+            if review.get("id") is not None:
+                submitted_at_by_review_id[review["id"]] = _parse_github_time(review.get("submitted_at"))
+            body = review.get("body") or ""
+            match = VERDICT_MARKER_RE.search(body)
+            if not match or not _is_own(review):
+                continue
+            marker_sha = match.group(1) or ""
+            commit_id = review.get("commit_id") or ""
+            # The marker may hold an abbreviated hash; prefer the full id of the same commit, so
+            # it compares equal to the head. A marker naming another commit is kept as is.
+            if not marker_sha or commit_id.startswith(marker_sha):
+                marker_sha = commit_id or marker_sha
+            review_round = PreviousRound(
+                submitted_at=_parse_github_time(review.get("submitted_at")),
+                commit_sha=marker_sha,
+                summary=body,
+            )
+            rounds.append(review_round)
+            if review.get("id") is not None:
+                rounds_by_review_id[review["id"]] = review_round
+
+        identities = get_pr_review_comment_identifiers(full=True, incremental=True)
+        author_comments = []
+        for comment in self._list_pr_json(f"{issue_api_url}/comments"):
+            body = comment.get("body") or ""
+            if _is_own(comment) and comment_matches_any_identity(body, identities):
+                # The persistent comment is edited in place on every review: its content is
+                # the latest review's, so it sits in the timeline at its last edit, while
+                # its creation still marks when reviewing began (see PreviousRound.started_at).
+                created_at = _parse_github_time(comment.get("created_at"))
+                rounds.append(PreviousRound(
+                    submitted_at=_parse_github_time(comment.get("updated_at")) or created_at,
+                    created_at=created_at,
+                    summary=body,
+                ))
+                continue
+            # An author comment quoting an earlier review is still the author's own words.
+            if _is_author(comment) and not is_bare_review_request(body):
+                author_comments.append(AuthorComment(body=body, created_at=_last_written(comment)))
+
+        findings_by_comment_id = {}
+        replies = []
+        for comment in self._list_pr_json(f"{pr_api_url}/comments"):
+            body = comment.get("body") or ""
+            if comment.get("pull_request_review_id") not in submitted_at_by_review_id:
+                continue
+            if comment.get("in_reply_to_id"):
+                if _is_author(comment):
+                    replies.append((comment["in_reply_to_id"], body, _last_written(comment)))
+                continue
+            if not KEY_ISSUE_LOCATION_MARKER_RE.search(body) or not _is_own(comment):
+                continue
+            line_end = comment.get("original_line") or comment.get("line")
+            line_start = comment.get("original_start_line") or comment.get("start_line") or line_end
+            finding = PreviousFinding(
+                path=comment.get("path") or "",
+                body=body,
+                line_start=line_start,
+                line_end=line_end,
+                # GitHub drops the diff position of a comment whose lines have since changed.
+                outdated=comment.get("position") is None,
+            )
+            findings_by_comment_id[comment.get("id")] = finding
+            review_id = comment.get("pull_request_review_id")
+            review_round = rounds_by_review_id.get(review_id)
+            if review_round is None:
+                # Posted outside a verdict review (the older publishing path): its own round.
+                # Dated when its review was published, not when the draft comment was written.
+                review_round = PreviousRound(
+                    submitted_at=submitted_at_by_review_id.get(review_id)
+                    or _parse_github_time(comment.get("created_at")),
+                    commit_sha=comment.get("original_commit_id") or "",
+                )
+                rounds.append(review_round)
+                if review_id is not None:
+                    rounds_by_review_id[review_id] = review_round
+            review_round.findings.append(finding)
+        author_replies = [AuthorReply(body=body, created_at=created_at, finding=findings_by_comment_id[reply_to])
+                          for reply_to, body, created_at in replies if reply_to in findings_by_comment_id]
+
+        rounds.sort(key=lambda review_round: as_utc(review_round.submitted_at))
+        history = PreviousReviewRounds(rounds=rounds, author_comments=author_comments,
+                                       author_replies=author_replies,
+                                       head_sha=self.get_head_commit_sha() or "",
+                                       author_is_bot=author_is_bot)
+        last_sha = history.last_reviewed_sha
+        if rounds and last_sha and history.head_sha and last_sha != history.head_sha:
+            try:
+                compare = self.repo_obj.compare(last_sha, history.head_sha)
+                # GitHub compares from the merge base. That is the change since the last review
+                # only when the reviewed commit is an ancestor of the head ("ahead"); after a
+                # rebase or a reset ("diverged", "behind") it would hide what was rewritten.
+                # GitHub returns at most 300 files per comparison; a list that long may be cut
+                # short, and a partial list would misstate what changed, so it stays unknown.
+                files = list(compare.files) if getattr(compare, "status", None) == "ahead" else None
+                if files is not None and len(files) < _COMPARE_FILES_LIMIT:
+                    history.changed_files_since_last_review = [
+                        getattr(file, "filename", "") for file in files if getattr(file, "filename", "")]
+            except Exception as e:
+                # A force-push can leave the last reviewed commit unreachable from the head.
+                get_logger().info(f"Could not list files changed since the last review, error: {e}")
+        return history
 
     def get_inline_comment_bodies(self) -> list[str]:
         """Bodies of every inline (review) comment currently on the PR."""

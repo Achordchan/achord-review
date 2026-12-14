@@ -117,6 +117,12 @@ inline_key_issues=false
 # carried-over findings on every re-review - each review then shows every finding it raised, at
 # the cost of duplicate comment threads on findings that stay open across pushes.
 dedup_carried_over_key_issues = true
+# On a re-review, show the model this bot's earlier findings and summaries on the PR, and the
+# top-level comments the PR author posted in reply, so it does not re-raise a finding the author
+# declined with a reason or ask to undo what an earlier round requested. The value caps that
+# block in characters (oldest rounds are dropped first); 0 turns it off. Read only on providers
+# that implement get_previous_review_rounds (currently GitHub).
+previous_rounds_max_chars = 16000
 extra_instructions = ""
 num_max_findings = 3
 # Ask the model for a short "standard fix" on each finding (the smallest change that resolves it),

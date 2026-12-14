@@ -552,6 +552,15 @@ class GitProvider(ABC):
     def get_issue_comments(self):
         pass
 
+    def get_previous_review_rounds(self):
+        """This bot's earlier reviews of the PR and the author's replies to them.
+
+        Returns a pr_agent.algo.review_rounds.PreviousReviewRounds, or None when the
+        provider cannot tell. The default is None, so a provider that does not implement
+        it reviews without memory of earlier rounds, as before.
+        """
+        return None
+
     def get_comment_url(self, comment) -> str:
         return ""
 
