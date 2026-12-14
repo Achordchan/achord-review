@@ -29,6 +29,9 @@ _ENTRY_SHARE = 3
 _HEADER_SHARE = 4
 # Room kept for the "(N older entries omitted for length.)" line and its newline.
 _NOTICE_RESERVE = 48
+# The record may take at most this share of the model's input window, whatever the character
+# cap, so the diff, which the review cannot do without, keeps the rest.
+_MODEL_WINDOW_SHARE = 4
 
 _USAGE_GUIDE_RE = re.compile(r"<details>\s*<summary>(?:(?!</summary>).)*Tool usage guide.*?</details>",
                              re.DOTALL | re.IGNORECASE)
@@ -38,8 +41,9 @@ _IMG_ALT_RE = re.compile(r"<img\b[^<>]*?\balt=\"([^\"<>]*)\"[^<>]*>", re.IGNOREC
 _BREAK_RE = re.compile(r"<br\s*/?>|</(?:p|tr|li|h\d|details|summary|table)>", re.IGNORECASE)
 # Only the layout tags review comments are built from: a bare "<...>" in prose (List<String>)
 # is content, not markup.
+# The tag name must end at whitespace, "/" or ">", as in HTML: Result<A, B> is a type.
 _TAG_RE = re.compile(r"</?(?:a|b|strong|em|i|sub|sup|span|div|p|br|hr|img|details|summary|table|thead|tbody|"
-                     r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)\b[^<>]*>", re.IGNORECASE)
+                     r"tr|td|th|ul|ol|li|h[1-6]|code|pre|blockquote)(?=[\s/>])[^<>]*>", re.IGNORECASE)
 # A line that opens or closes a fenced code block. Matched one line at a time, so a long
 # unmatched fence costs one pass, never a rescan.
 _FENCE_LINE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
@@ -526,6 +530,30 @@ def render_previous_rounds(history: Optional[PreviousReviewRounds], max_chars: i
     return _clip(rendered, max_chars)
 
 
+def _render_within_model_window(history, max_chars: int) -> str:
+    """Render within max_chars and within the model-window share, shrinking the cap to fit.
+
+    Characters are a poor proxy for tokens (logs, non-Latin text), so the rendered text is
+    measured and, if it is over, rendered again at a proportionally smaller cap.
+    """
+    from pr_agent.algo.token_handler import TokenEncoder
+    from pr_agent.algo.utils import get_max_tokens
+
+    token_cap = get_max_tokens(get_settings().config.model) // _MODEL_WINDOW_SHARE
+    encoder = TokenEncoder.get_token_encoder()
+    text = render_previous_rounds(history, max_chars)
+    for _ in range(8):
+        if not text:
+            return ""
+        tokens = len(encoder.encode(text))
+        if tokens <= token_cap:
+            return text
+        max_chars = min(len(text) - 1, int(len(text) * token_cap / tokens * 0.9))
+        text = render_previous_rounds(history, max_chars)
+    get_logger().info("Earlier review rounds do not fit the model window; reviewing without them")
+    return ""
+
+
 def get_previous_rounds(git_provider) -> str:
     """The `previous_rounds` prompt variable: earlier rounds on this PR, or "".
 
@@ -533,7 +561,7 @@ def get_previous_rounds(git_provider) -> str:
     """
     try:
         max_chars = int(get_settings().pr_reviewer.get("previous_rounds_max_chars", DEFAULT_MAX_CHARS))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         max_chars = DEFAULT_MAX_CHARS
     if max_chars <= 0:
         return ""
@@ -554,7 +582,7 @@ def get_previous_rounds(git_provider) -> str:
         get_logger().warning(f"Failed to read earlier review rounds, reviewing without them, error: {e}")
         return ""
     try:
-        return render_previous_rounds(history, max_chars)
+        return _render_within_model_window(history, max_chars)
     except Exception as e:
         get_logger().warning(f"Failed to render earlier review rounds, reviewing without them, error: {e}")
         return ""

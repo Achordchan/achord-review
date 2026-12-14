@@ -1720,12 +1720,12 @@ class GithubProvider(GitProvider):
         # Every inline comment belongs to a review. Only reviews listed here as submitted are
         # part of the published record: a pending one is a draft only its author sees, and one
         # started after this listing is unknown, so both are left out.
-        submitted_review_ids = set()
+        submitted_at_by_review_id = {}
         for review in self._list_pr_json(f"{pr_api_url}/reviews"):
             if review.get("state") == "PENDING" or not review.get("submitted_at"):
                 continue
             if review.get("id") is not None:
-                submitted_review_ids.add(review["id"])
+                submitted_at_by_review_id[review["id"]] = _parse_github_time(review.get("submitted_at"))
             body = review.get("body") or ""
             match = VERDICT_MARKER_RE.search(body)
             if not match or not _is_own(review):
@@ -1768,7 +1768,7 @@ class GithubProvider(GitProvider):
         replies = []
         for comment in self._list_pr_json(f"{pr_api_url}/comments"):
             body = comment.get("body") or ""
-            if comment.get("pull_request_review_id") not in submitted_review_ids:
+            if comment.get("pull_request_review_id") not in submitted_at_by_review_id:
                 continue
             if comment.get("in_reply_to_id"):
                 if _is_author(comment):
@@ -1791,8 +1791,10 @@ class GithubProvider(GitProvider):
             review_round = rounds_by_review_id.get(review_id)
             if review_round is None:
                 # Posted outside a verdict review (the older publishing path): its own round.
+                # Dated when its review was published, not when the draft comment was written.
                 review_round = PreviousRound(
-                    submitted_at=_parse_github_time(comment.get("created_at")),
+                    submitted_at=submitted_at_by_review_id.get(review_id)
+                    or _parse_github_time(comment.get("created_at")),
                     commit_sha=comment.get("original_commit_id") or "",
                 )
                 rounds.append(review_round)

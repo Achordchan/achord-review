@@ -327,6 +327,16 @@ class TestGithubGathering:
         assert [r.body for r in history.author_replies] == ["Declined: closed by the caller."]
         assert [f.body for r in history.rounds for f in r.findings] == [_finding_body("Leak")]
 
+    def test_standalone_round_is_dated_when_its_review_was_submitted(self, bot_user):
+        marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
+        # Drafted at 8:00, before the verdict review at 9:00, but only submitted at 11:00.
+        pr = _PR(reviews=[_review(6, marker, "1111111", _t(9)), _review(55, "", "3333333", _t(11))],
+                 comments=[_inline(1, _finding_body("Leak"), _t(8), review_id=55, commit="3333333")],
+                 issue_comments=[_issue_comment("Written between the two.", _t(10))])
+        history = _provider(pr).get_previous_review_rounds()
+        assert [r.submitted_at for r in history.rounds] == [_t(9), _t(11)]
+        assert history.last_reviewed_sha == "3333333"
+
     def test_edited_comment_sits_at_its_last_edit(self, bot_user):
         marker = "s\n<!-- pr-agent-review-verdict: 1111111 -->"
         edited = _issue_comment("Declined: the retry is deliberate.", _t(8))
@@ -536,6 +546,9 @@ class TestRendering:
         assert "`<details>`" in cleaned
         assert "List<String>" in cleaned
         assert "<b>kept</b>" in cleaned
+        prose = clean_comment_text("Result<A, B> differs from Result<B, A>; Map<I,P> too. <b>bold</b>")
+        assert "Result<A, B> differs from Result<B, A>; Map<I,P> too." in prose
+        assert "bold" in prose and "<b>" not in prose
         assert "<summary>" not in cleaned
 
     def test_hidden_comment_containing_code_is_dropped(self):
@@ -684,6 +697,32 @@ class TestGating:
         max_chars(600)
         text = get_previous_rounds(_NoHistoryProvider(history=_history(5, body_len=300)))
         assert 0 < len(text) <= 600
+
+    @pytest.mark.parametrize("value", [float("inf"), float("-inf"), "nan", None])
+    def test_unusable_cap_falls_back_to_the_default(self, max_chars, value):
+        max_chars(value)
+        assert "finding 0" in get_previous_rounds(_NoHistoryProvider(history=_history(1)))
+
+    def test_record_fits_a_share_of_a_small_model_window(self, max_chars, monkeypatch):
+        from pr_agent.algo import utils as algo_utils
+        from pr_agent.algo.token_handler import TokenEncoder
+
+        max_chars(16000)
+        monkeypatch.setattr(algo_utils, "get_max_tokens", lambda model: 2000)
+        history = _history(3, body_len=40)
+        # Token-dense author replies: non-Latin text and log noise cost far more than a token a char.
+        history.author_comments = [AuthorComment("不修：" + "日志行 \\x00 #%$ " * 400, _t(10 + i)) for i in range(4)]
+        text = get_previous_rounds(_NoHistoryProvider(history=history))
+        assert text and len(TokenEncoder.get_token_encoder().encode(text)) <= 2000 // 4
+        assert "不修" in text  # the newest entries are what is kept
+
+    def test_unknown_model_window_disables_the_record(self, max_chars, monkeypatch):
+        from pr_agent.algo import utils as algo_utils
+
+        def unknown(model):
+            raise Exception("model not in MAX_TOKENS")
+        monkeypatch.setattr(algo_utils, "get_max_tokens", unknown)
+        assert get_previous_rounds(_NoHistoryProvider(history=_history(1))) == ""
 
 
 class TestPromptGating:
